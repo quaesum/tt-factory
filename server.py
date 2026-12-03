@@ -1,9 +1,19 @@
 """Local content workflow studio. Python 3.11+, no Python dependencies."""
+from smart_clips import ClipStore, ClipController, source_fingerprint
+from clip_sources import SourceManager, SOURCE_LOCK, source_job
+from runtime_redact import safe_url
+from download_options import download_arguments, cleanup_download
+import runtime_app
+from runtime_config import validate_runtime_config
+import signal
+import creation_export
+import publishing
 import argparse
 import base64
 import binascii
 from contextlib import contextmanager
 import difflib
+import datetime
 import hashlib
 import json
 import math
@@ -28,13 +38,19 @@ ROOT = Path(__file__).resolve().parent
 os.environ['PATH'] = str(ROOT / 'tools' / 'bin') + os.pathsep + os.environ.get('PATH', '')
 DATA = Path(os.environ.get('TT_DATA_DIR', ROOT / 'data')).resolve()
 LOCK = threading.RLock()
+RUNTIME_LOCK = threading.RLock()
+RUNTIME_USERS = 0
+RUNTIME = None
+CLIPS = None
 ACTIVE = set()
 VOICE_ACTIVE = set()
+DOWNLOAD_LOCK = threading.RLock()
+DOWNLOADS = {}
 SESSION = secrets.token_urlsafe(32)
 DEFAULTS = {
-    'llm_url': 'http://127.0.0.1:11434/v1', 'llm_model': 'qwen3:8b', 'llm_format': 'schema',
+    'llm_url': 'http://127.0.0.1:11434/v1', 'llm_model': 'qwen3:8b', 'clip_llm_model': '', 'llm_format': 'schema',
     'tts_url': 'http://127.0.0.1:7865/', 'tts_adapter': 'gradio',
-    'gradio_python': 'work/qwen3-venv/bin/python', 'gradio_device': 'GPU',
+    'gradio_python': 'work/qwen3-venv/bin/python', 'gradio_device': 'CPU',
     'gradio_seed': 137, 'gradio_mode': 'continuous', 'gradio_profile': 'eco',
     'gradio_model': 'Base 1.7B · по образцу',
     'reference_audio': 'outputs/qwen-studio/references/control-female.wav',
@@ -44,7 +60,7 @@ DEFAULTS = {
     'speed': 1.0, 'instructions': '',
     'asr_url': 'http://127.0.0.1:8000/v1/audio/transcriptions', 'asr_model': 'whisper-1',
     'asr_adapter': 'local', 'asr_python': 'tools/asr/bin/python', 'whisper_model': 'small',
-    'language': 'ru', 'wer_threshold': 0.12,
+    'language': 'ru', 'wer_threshold': 0.12, 'runtime': validate_runtime_config({}),
 }
 
 
@@ -73,15 +89,31 @@ def init():
         CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY, body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS transfers(id TEXT PRIMARY KEY, body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS voices(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS background_uses(asset_id TEXT NOT NULL, start REAL NOT NULL, duration REAL NOT NULL,
+          PRIMARY KEY(asset_id,start,duration));
         ''')
+    clip_store = ClipStore(DATA)
+    clip_store.recover()
+    from project_deletion import ProjectDeleter
+    ProjectDeleter(clip_store,ROOT).recover()
+    source_manager = SourceManager(clip_store, ROOT / 'export' / 'smart-clips')
+    source_manager.resume_restorations()
+    source_manager.resume_source_deletions()
     # A killed process must never leave work displayed as running.
     for w in workflows():
+        for p in w['parts']:
+            if p.get('video') and p.get('clip'):
+                remember_background(p['clip'])
+        for p in w['parts']:
+            if p.get('browser_publication', {}).get('status') == 'submitting':
+                p['browser_publication']['status'] = 'uncertain'
+                save(w)
         if w.get('running'):
             w['running'] = False
             w['error'] = 'Обработка прервана перезапуском. Запустите этап повторно.'
             save(w)
     for t in transfers():
-        if t['status'] not in ('ready', 'failed'):
+        if t['status'] not in ('ready', 'failed', 'cancelled'):
             update_transfer(t['id'], status='failed', error='Загрузка прервана перезапуском сервера. Повторите её.')
     for v in voices():
         if v.get('status') == 'running':
@@ -113,12 +145,46 @@ def create_transfer(tid, name, kind, total=None):
 
 
 def update_transfer(tid, **fields):
-    with db() as con:
+    with DOWNLOAD_LOCK, db() as con:
         row = con.execute('SELECT body FROM transfers WHERE id=?', (tid,)).fetchone()
         if not row:
             return
-        t = json.loads(row['body']) | fields | {'updated': time.time()}
+        previous = json.loads(row['body'])
+        if previous['status'] in ('cancelling', 'cancelled') and fields.get('status') not in (None, 'cancelled'):
+            return
+        t = previous | fields | {'updated': time.time()}
         con.execute('UPDATE transfers SET body=? WHERE id=?', (json.dumps(t, ensure_ascii=False), tid))
+
+
+def kill_download(process):
+    if process is not None and process.poll() is None:
+        try:
+            if getattr(process, 'pid', None):
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except ProcessLookupError:
+            pass
+
+
+def cancel_transfer(tid):
+    with DOWNLOAD_LOCK:
+        with db() as con:
+            row = con.execute('SELECT body FROM transfers WHERE id=?', (tid,)).fetchone()
+        if not row:
+            raise AppError('Загрузка ещё не началась. Повторите остановку через секунду.')
+        transfer = json.loads(row['body'])
+        if transfer['kind'] != 'url':
+            raise AppError('Остановка доступна для скачивания по ссылке')
+        if transfer['status'] in ('ready', 'failed', 'cancelled'):
+            return transfer
+        job = DOWNLOADS.get(tid)
+        if not job:
+            raise AppError('Активная загрузка не найдена. Обновите страницу.')
+        job['cancel'].set()
+        update_transfer(tid, status='cancelling', speed=None, eta=None)
+        kill_download(job['process'])
+        return transfer | {'status':'cancelling'}
 
 
 def download_progress(tid, line):
@@ -136,25 +202,75 @@ def download_progress(tid, line):
 
 
 def download_asset(body):
+    aid = body.get('replace_asset_id')
+    store = ClipStore(DATA)
+    if not aid:
+        return _download_asset(body)
+    with source_job(store, aid, exclusive=True):
+        old = store.asset(aid)
+        if old.get('file_state') != 'deleted':
+            raise AppError('Повторное скачивание доступно после удаления файла исходника')
+        if not old.get('source_url'):
+            raise AppError('Ссылка отсутствует. Добавьте исходник вручную.')
+        incoming = _download_asset(body | {'url': old['source_url'], 'category': 'clips', 'name': old.get('name', 'Исходник')})
+        try:
+            return finish_source_restoration(store, aid, old, incoming)
+        except Exception:
+            SourceManager(store, ROOT / 'export' / 'smart-clips').discard_restoration(incoming)
+            raise
+
+
+def finish_source_restoration(store, aid, old, incoming):
+    incoming['fingerprint'] = source_fingerprint(media_path(incoming['file']))
+    with SOURCE_LOCK:
+        restored = old | incoming | {'id': aid, 'file_state': 'available'}
+        restored.pop('restore_target_id', None)
+        changes=[]
+        if old.get('fingerprint') != incoming['fingerprint']:
+            for w in store.list():
+                if w['source_asset_id'] == aid:
+                    w.update(analysis_stale=True, source_duration=incoming['duration'])
+                    changes.append(w)
+        with store.db() as con:
+            con.execute('DELETE FROM assets WHERE id=?', (incoming['id'],))
+            con.execute('INSERT OR REPLACE INTO assets VALUES (?,?)', (aid, json.dumps(restored)))
+            for w in changes:
+                con.execute('UPDATE clip_workflows SET body=? WHERE id=?',(json.dumps(w),w['id']))
+            for row in con.execute('SELECT id,body FROM transfers').fetchall():
+                t = json.loads(row['body'])
+                if t.get('asset_id') == incoming['id']:
+                    t['asset_id'] = aid
+                    con.execute('UPDATE transfers SET body=? WHERE id=?', (json.dumps(t), row['id']))
+    return restored
+
+
+def _download_asset(body):
     url = validate_url(body.get('url', ''))
     title = text(body.get('name') or 'Видео по ссылке', 'Название видео', 180)
     category = body.get('category', 'unboxing')
-    if category not in ('unboxing', 'repair'):
+    if category not in ('unboxing', 'repair', 'clips'):
         raise AppError('Неизвестная категория')
     t = create_transfer(body.get('transfer_id'), title, 'url')
+    if body.get('replace_asset_id'):
+        update_transfer(t['id'], asset_id=body['replace_asset_id'])
     target = media_path(uid() + '.mp4')
+    job = {'cancel': threading.Event(), 'process': None}
+    with DOWNLOAD_LOCK:
+        DOWNLOADS[t['id']] = job
+    a = None
     try:
         try:
-            process = subprocess.Popen(['yt-dlp', '--no-playlist', '--max-filesize', '1G', '--socket-timeout', '30',
-                '--restrict-filenames', '--newline', '--no-colors', '--progress', '--progress-template',
-                'download:TT_PROGRESS:%(progress)j', '-f', 'bv[ext=mp4]/bv', '--merge-output-format', 'mp4',
-                '-o', str(target), '--', url], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+            with DOWNLOAD_LOCK:
+                if job['cancel'].is_set():
+                    raise AppError('Скачивание остановлено')
+                process = subprocess.Popen(download_arguments(target, category) + ['--', url], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', start_new_session=True)
+                job['process'] = process
         except FileNotFoundError:
             raise AppError('Не установлен yt-dlp. См. README → зависимости.') from None
         expired = threading.Event()
         def timeout():
             expired.set()
-            process.kill()
+            kill_download(process)
         timer = threading.Timer(600, timeout)
         timer.start()
         output = ''
@@ -163,27 +279,47 @@ def download_asset(body):
                 if line.startswith('TT_PROGRESS:'):
                     download_progress(t['id'], line)
                 else:
-                    output = (output + line)[-1200:]
+                    output = (output + line)[-8000:]
             code = process.wait()
         finally:
             timer.cancel()
             process.stdout.close()
             if process.poll() is None:
-                process.kill()
+                kill_download(process)
             process.wait()
+        if job['cancel'].is_set():
+            raise AppError('Скачивание остановлено')
         if expired.is_set():
             raise AppError('Превышено время скачивания видео (10 минут). Повторите загрузку.')
         if code:
             raise AppError('Не удалось скачать видео: ' + output.strip())
         update_transfer(t['id'], status='checking', speed=None, eta=None)
-        a = make_asset(target, title, category)
-        update_transfer(t['id'], status='ready', asset_id=a['id'], downloaded=target.stat().st_size,
-                        total=target.stat().st_size)
+        with SOURCE_LOCK:
+            a = make_asset(target, title, category)
+            a.update(source_url=url, file_state='restoring' if body.get('replace_asset_id') else 'available')
+            if body.get('replace_asset_id'): a['restore_target_id']=body['replace_asset_id']
+            with db() as con:
+                con.execute('UPDATE assets SET body=? WHERE id=?', (json.dumps(a), a['id']))
+        with DOWNLOAD_LOCK:
+            if job['cancel'].is_set():
+                raise AppError('Скачивание остановлено')
+            update_transfer(t['id'], status='ready', asset_id=a['id'], downloaded=target.stat().st_size,
+                            total=target.stat().st_size)
         return a
     except Exception as exc:
-        target.unlink(missing_ok=True)
-        update_transfer(t['id'], status='failed', error=str(exc) if isinstance(exc, AppError) else 'Не удалось обработать видео')
+        if a:
+            with db() as con:
+                con.execute('DELETE FROM assets WHERE id=?', (a['id'],))
+        cleanup_download(target)
+        cancelled = job['cancel'].is_set()
+        update_transfer(t['id'], status='cancelled' if cancelled else 'failed', speed=None, eta=None,
+                        error='' if cancelled else str(exc) if isinstance(exc, AppError) else 'Не удалось обработать видео')
+        if cancelled:
+            raise AppError('Скачивание остановлено') from None
         raise
+    finally:
+        with DOWNLOAD_LOCK:
+            DOWNLOADS.pop(t['id'], None)
 
 
 def workflows():
@@ -196,7 +332,9 @@ def load(wid):
         row = con.execute('SELECT body FROM workflows WHERE id=?', (wid,)).fetchone()
     if not row:
         raise AppError('Workflow не найден')
-    return json.loads(row['body'])
+    w=json.loads(row['body'])
+    if w.get('deleting'):raise AppError('Удаление workflow не завершено. Повторите удаление.')
+    return w
 
 
 def save(w):
@@ -204,6 +342,15 @@ def save(w):
     with db() as con:
         con.execute('INSERT OR REPLACE INTO workflows VALUES (?,?)', (w['id'], json.dumps(w, ensure_ascii=False)))
     return w
+
+
+def public_settings(value):
+    value = json.loads(json.dumps(value))
+    for key in ('llm_url','tts_url','asr_url'):
+        if key in value: value[key] = safe_url(value[key])
+    for service in value.get('runtime',{}).get('services',{}).values():
+        for key in ('argv','cwd','endpoint','python','cache'): service.pop(key, None)
+    return value
 
 
 def settings():
@@ -262,6 +409,11 @@ def assign_voice(w, vid):
 
 
 def preview_voice(vid, body):
+    with RUNTIME_LOCK:
+        return _preview_voice(vid, body)
+
+
+def _preview_voice(vid, body):
     content = text(body.get('text'), 'Текст пробы', 1200)
     with LOCK:
         if vid in VOICE_ACTIVE:
@@ -316,12 +468,34 @@ def text(value, name, limit=20000):
 
 
 def update_settings(body):
+    with RUNTIME_LOCK:
+        return _update_settings(body)
+
+
+def _update_settings(body):
     s = settings()
     for k, v in body.items():
         if k not in DEFAULTS:
             raise AppError(f'Неизвестная настройка: {k}')
-        if k.endswith('_url'):
+        if k == 'runtime':
+            try:
+                if not isinstance(v, dict): raise ValueError('Нужен объект настроек runtime')
+                existing = s.get('runtime', {}).get('services', {})
+                v = dict(v)
+                if isinstance(v.get('services', {}), dict):
+                    v['services'] = {key: existing.get(key,{}) | item if isinstance(item,dict) else item for key,item in v.get('services',existing).items()}
+                v = validate_runtime_config(v)
+                if RUNTIME is not None and runtime_busy():
+                    raise ValueError('Дождитесь завершения активных операций')
+            except ValueError as exc:
+                raise AppError(str(exc)) from None
+        elif k.endswith('_url'):
+            if v == safe_url(s[k]): v = s[k]
             v = validate_url(v)
+        elif k == 'clip_llm_model':
+            if not isinstance(v, str) or len(v) > 2000:
+                raise AppError('Модель Smart Clips: нужен текст длиной до 2000 символов')
+            v = v.strip()
         elif k == 'speed':
             v = number(v, 0.5, 2, 'Скорость')
         elif k == 'wer_threshold':
@@ -354,7 +528,8 @@ def create(body):
          'prompt': text(body.get('prompt'), 'Идея'), 'count': count,
          'seconds': int(number(body.get('seconds', 45), 10, 180, 'Длительность')),
          'category': body.get('category', 'unboxing'), 'asset_id': '',
-         'story_provider': body.get('story_provider', 'local'),
+         'story_provider': body.get('story_provider', 'local'), 'automatic_review': True,
+         'output_speed': number(body.get('output_speed', 1), .5, 2, 'Скорость итогового видео'),
          'parts': [], 'running': False, 'stage': '', 'error': '', 'events': [],
          'created': time.time(), 'voice': {k: settings()[k] for k in ('voice', 'speed', 'instructions')}}
     if w['category'] not in ('unboxing', 'repair'):
@@ -393,9 +568,36 @@ def auth(env):
     return {'Authorization': f'Bearer {token}'} if token else {}
 
 
+def run_process(args, **kwargs):
+    if RUNTIME is None:
+        return subprocess.run(args, **kwargs)
+    from runtime_adapters import stop_process
+    data = kwargs.pop('input', None)
+    timeout = kwargs.pop('timeout', None)
+    kwargs.pop('capture_output', None)
+    proc = subprocess.Popen(args, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **kwargs)
+    manager = RUNTIME
+    try:
+        manager.register_process(proc)
+        try:
+            stdout, stderr = proc.communicate(data, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            stop_process(proc, 1)
+            raise
+        return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+    finally:
+        manager.unregister_process(proc)
+        if proc.poll() is None:
+            stop_process(proc, 1)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream and not stream.closed:
+                stream.close()
+
+
 def command(args, timeout=600):
     try:
-        r = subprocess.run(args, capture_output=True, timeout=timeout)
+        r = run_process(args, capture_output=True, timeout=timeout)
     except FileNotFoundError:
         raise AppError(f'Не установлен {args[0]}. См. README → зависимости.') from None
     except subprocess.TimeoutExpired:
@@ -423,7 +625,7 @@ def make_asset(path, title, category):
     if b'video' not in probe:
         raise AppError('В файле нет видеодорожки')
     a = {'id': uid(), 'name': title[:180], 'file': path.name, 'duration': d,
-         'category': category, 'created': time.time()}
+         'category': category, 'file_state': 'available', 'created': time.time()}
     with db() as con:
         con.execute('INSERT INTO assets VALUES (?,?)', (a['id'], json.dumps(a)))
     return a
@@ -465,7 +667,26 @@ def story_timing(w, value):
                      'status': 'short' if words < limits['min_words'] else 'long' if words > limits['max_words'] else 'ok'}
 
 
+def execute_managed(model_id, operation, payload, legacy):
+    global RUNTIME_USERS
+    with RUNTIME_LOCK:
+        manager = RUNTIME
+        if manager is not None: RUNTIME_USERS += 1
+    if manager is None: return legacy()
+    try:
+        with manager.lease(model_id, operation) as lease:
+            return lease.invoke(payload | {'call': legacy} if not (model_id == 'asr' and operation == 'transcribe') else payload)
+    except (RuntimeError, TimeoutError, ValueError) as exc:
+        raise AppError(str(exc)) from None
+    finally:
+        with RUNTIME_LOCK: RUNTIME_USERS -= 1
+
+
 def request_story(w, prompt, count):
+    return execute_managed('llm', 'chat', {}, lambda: _request_story(w, prompt, count))
+
+
+def _request_story(w, prompt, count):
     s, limits = settings(), story_limits(w)
     paragraph_count = max(1, math.ceil(limits['target_words'] / 50))
     min_chars = max(30, math.ceil(limits['target_words'] * 6 / paragraph_count))
@@ -481,7 +702,8 @@ def request_story(w, prompt, count):
     prompt += (f'\nФормат ответа: JSON с parts; у каждой части title, paragraphs и caption. '
                f'paragraphs — массив ровно из {paragraph_count} полноценных связанных абзацев, '
                f'по {min_chars}–{max_chars} символов каждый. Суммарно {limits["min_words"]}–{limits["max_words"]} слов В КАЖДОЙ части. '
-               'Не нумеруй абзацы, не пиши план и служебные пояснения; это готовая речь рассказчика.')
+               'Не нумеруй абзацы, не пиши план и служебные пояснения; это готовая речь рассказчика. '
+               'caption — интригующее описание этой части, без спойлеров, с пятью релевантными хэштегами историй и конкретной темы. Не утверждай, что хэштеги сейчас в тренде без данных.')
     payload = {'model': s['llm_model'], 'messages': [
         {'role': 'system', 'content': 'Ты сценарист русскоязычных историй для озвучки. Пиши полноценные сцены с действиями, диалогами и деталями. Соблюдай заданное количество СЛОВ в КАЖДОЙ части. Не выдавай план или пересказ вместо истории. Разделяй текст каждой части на полноценные связанные абзацы. Используй естественные диалоги и описания. Верни только JSON.'},
         {'role': 'user', 'content': prompt}], 'temperature': 0.7,
@@ -577,6 +799,10 @@ def repair_story(w):
 
 
 def synthesize_audio(content, voice, path, progress_file=None):
+    return execute_managed('tts', 'synthesize', {}, lambda: _synthesize_audio(content, voice, path, progress_file))
+
+
+def _synthesize_audio(content, voice, path, progress_file=None):
     s = settings()
     if voice.get('reference_file'):
         if s['tts_adapter'] != 'gradio':
@@ -594,7 +820,7 @@ def synthesize_audio(content, voice, path, progress_file=None):
         if progress_file:
             config['progress_file'] = str(progress_file)
         try:
-            proc = subprocess.run([str(python), str(ROOT / 'qwen_bridge.py')], input=json.dumps(config).encode(),
+            proc = run_process([str(python), str(ROOT / 'qwen_bridge.py')], input=json.dumps(config).encode(),
                                   capture_output=True, timeout=1800)
         except subprocess.TimeoutExpired:
             raise AppError('Qwen не завершил озвучку за 30 минут. Проверьте Voice Studio.') from None
@@ -620,6 +846,9 @@ def speech(w, p):
         return
     path = media_path(uid() + '.wav')
     p['speech_progress'] = uid() + '.json'
+    media_path(p['speech_progress']).write_text(json.dumps({
+        'status':'STARTING','message':'Подготовка TTS: ожидание ресурсов и запуск Voice Studio.',
+        'updated':time.time()},ensure_ascii=False),encoding='utf-8')
     save(w)
     d = synthesize_audio(p['text'], w['voice'], path, media_path(p['speech_progress']))
     p.update(audio=path.name, duration=d, check=None, video='', clip=None, draft=None)
@@ -640,19 +869,22 @@ def check(w, p):
             raise AppError('Для локальной проверки и субтитров выполните bash scripts/setup-asr.sh с Python 3.11. См. README.')
         config = {'audio': str(media_path(p['audio'])), 'model': s['whisper_model'],
                   'language': s['language'], 'cache': str(DATA / 'models')}
-        try:
-            process = subprocess.run([str(python), str(ROOT / 'asr_bridge.py')], input=json.dumps(config).encode(),
-                                     capture_output=True, timeout=1800)
-        except subprocess.TimeoutExpired:
-            raise AppError('Превышено время локального распознавания') from None
-        if process.returncode:
-            raise AppError('Whisper: ' + process.stderr.decode(errors='replace')[-700:])
-        try:
-            result = json.loads(process.stdout)
-        except ValueError:
-            raise AppError('Whisper вернул некорректный результат') from None
+        if RUNTIME is not None:
+            result = execute_managed('asr', 'transcribe', config, lambda: None)
+        else:
+            try:
+                process = subprocess.run([str(python), str(ROOT / 'asr_bridge.py')], input=json.dumps(config).encode(),
+                                         capture_output=True, timeout=1800)
+            except subprocess.TimeoutExpired:
+                raise AppError('Превышено время локального распознавания') from None
+            if process.returncode:
+                raise AppError('Whisper: ' + process.stderr.decode(errors='replace')[-700:])
+            try:
+                result = json.loads(process.stdout)
+            except ValueError:
+                raise AppError('Whisper вернул некорректный результат') from None
     else:
-        result = transcribe_http(s, p)
+        result = execute_managed('asr', 'http', {}, lambda: transcribe_http(s, p))
     if not isinstance(result, dict) or not isinstance(result.get('text'), str):
         raise AppError('ASR должен вернуть JSON с полем text')
     wer = compare(p['text'], result['text'])
@@ -678,7 +910,7 @@ def ass_time(seconds):
     return f'{cs // 360000}:{cs // 6000 % 60:02}:{cs // 100 % 60:02}.{cs % 100:02}'
 
 
-def subtitles(p):
+def subtitles(p, speed=1):
     raw = (p.get('check') or {}).get('words') or []
     if not raw:
         raise AppError('Для обязательных субтитров запустите ASR с временными метками слов перед монтажом')
@@ -739,20 +971,70 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         value = ' '.join(x['word'] for x in group)
         # ASR/user text must never become ASS formatting commands.
         value = value.replace('\\', '／').replace('{', '(').replace('}', ')').replace('\n', ' ').replace('\r', ' ')
-        lines.append(f"Dialogue: 0,{ass_time(group[0]['start'])},{ass_time(group[-1]['end'])},Default,,0,0,0,,{value}")
+        lines.append(f"Dialogue: 0,{ass_time(group[0]['start']/speed)},{ass_time(group[-1]['end']/speed)},Default,,0,0,0,,{value}")
     path = media_path(uid() + '.ass')
     path.write_text(header + '\n'.join(lines) + '\n', encoding='utf-8')
     return path
 
 
-def allocate(w, p, asset, d):
-    # Account for every reserved range in every workflow, also unfinished renders.
-    ranges = []
+def remember_background(clip):
+    with db() as con:
+        con.execute('INSERT OR IGNORE INTO background_uses VALUES (?,?,?)',
+                    (clip['asset_id'], clip['start'], clip['duration']))
+
+
+def background_ranges(asset, exclude_part=None):
+    # Published/rendered ranges remain used even after story replacement/deletion.
+    with db() as con:
+        ranges = [(r['start'], r['start']+r['duration']) for r in
+                  con.execute('SELECT start,duration FROM background_uses WHERE asset_id=?', (asset['id'],))]
     for other in workflows():
         for q in other['parts']:
             c = q.get('clip')
-            if c and c['asset_id'] == asset['id'] and q['id'] != p['id']:
-                ranges.append((c['start'], c['start'] + c['duration']))
+            if c and c['asset_id'] == asset['id'] and q['id'] != exclude_part:
+                ranges.append((c['start'], c['start']+c['duration']))
+    merged = []
+    for left, right in sorted(ranges):
+        left, right = max(0, left), min(asset['duration'], right)
+        if right <= left:
+            continue
+        if merged and left <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(right, merged[-1][1]))
+        else:
+            merged.append((left, right))
+    return merged
+
+
+def background_usage(asset):
+    ranges = background_ranges(asset)
+    free, start = [], 0.0
+    for left, right in ranges + [(asset['duration'], asset['duration'])]:
+        aligned = math.ceil(start*30-1e-7)/30
+        if left > aligned:
+            free.append({'start': aligned, 'duration': left-aligned})
+        start = max(start, right)
+    return {'free_seconds': sum(x['duration'] for x in free),
+            'largest_free_seconds': max((x['duration'] for x in free), default=0),
+            'used_seconds': sum(r-l for l,r in ranges), 'free_ranges': free}
+
+
+def choose_background(w, p, d):
+    candidates = [a for a in assets() if a.get('file') and a.get('file_state','available') == 'available'
+                  and (a['id'] == w['asset_id'] if w.get('asset_id') else a.get('category') == w['category'])]
+    # Spend the smallest usable remainder of a previously used source first.
+    candidates.sort(key=lambda a: (background_usage(a)['used_seconds'] == 0,
+                                    background_usage(a)['largest_free_seconds']))
+    for a in candidates:
+        try:
+            return a, allocate(w, p, a, d)
+        except AppError:
+            continue
+    raise AppError('Недостаточно непрерывного свободного фона для этой части. Выберите другой источник или добавьте видео в медиатеку.')
+
+
+def allocate(w, p, asset, d):
+    ranges = []
+    ranges = background_ranges(asset, p['id'])
     start = 0.0
     for left, right in sorted(ranges):
         start = math.ceil(start * 30 - 1e-7) / 30
@@ -765,36 +1047,194 @@ def allocate(w, p, asset, d):
     return {'asset_id': asset['id'], 'start': start, 'duration': d}
 
 
+METADATA_FIELDS = ('title', 'artist', 'description', 'comment', 'copyright', 'creation_time')
+
+
+def validate_metadata(body):
+    if not isinstance(body, dict) or set(body) - set(METADATA_FIELDS):
+        raise AppError('Неизвестные поля метаданных')
+    result = {}
+    for key in METADATA_FIELDS:
+        value = body.get(key, '')
+        if not isinstance(value, str) or len(value) > 2000 or any(ord(c) < 32 and c not in '\n\t' for c in value):
+            raise AppError('Некорректные метаданные: ' + key)
+        result[key] = value.strip()
+    if result['creation_time']:
+        try:
+            value = datetime.datetime.fromisoformat(result['creation_time'].replace('Z', '+00:00'))
+            value = value.replace(tzinfo=datetime.timezone.utc) if value.tzinfo is None else value
+            result['creation_time'] = value.astimezone(datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
+        except ValueError:
+            raise AppError('Дата создания должна быть в формате ISO 8601') from None
+    return result
+
+
+def metadata_args(meta):
+    args = ['-map_metadata', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1']
+    for key, value in meta.items():
+        args += ['-metadata', key+'='+value]
+    # Do not carry the source background's descriptive handler label into a new export.
+    args += ['-metadata:s:v:0', 'handler_name=VideoHandler', '-metadata:s:a:0', 'handler_name=SoundHandler']
+    return args
+
+
+def jpeg_metadata(source, target, meta):
+    try:
+        from PIL import Image
+    except ImportError:
+        raise AppError('Для метаданных JPEG установите Pillow: python3 -m pip install Pillow') from None
+    with Image.open(source) as image:
+        exif = image.getexif()
+    # Unicode Windows EXIF fields preserve Russian text; other EXIF and APP markers stay intact.
+    for tag, key in ((40091,'title'), (40093,'artist'), (40095,'description'), (40092,'comment')):
+        if meta[key]:
+            exif[tag] = (meta[key]+'\0').encode('utf-16le')
+        else:
+            exif.pop(tag, None)
+    for tag in (270, 315, 33432, 306):
+        exif.pop(tag, None)
+    if meta['copyright']:
+        exif[33432] = (meta['copyright']+'\0').encode('utf-8')
+    if meta['creation_time']:
+        exif[306] = meta['creation_time'][:19].replace('-', ':').replace('T', ' ')
+    block = exif.tobytes()
+    if len(block)+2 > 65535:
+        raise AppError('EXIF изображения слишком велик')
+    raw = source.read_bytes()
+    if not raw.startswith(b'\xff\xd8'):
+        raise AppError('Метаданные поддерживаются для JPEG-обложек')
+    output = bytearray(raw[:2])
+    output.extend(b'\xff\xe1'+(len(block)+2).to_bytes(2,'big')+block)
+    pos = 2
+    while pos < len(raw):
+        if raw[pos:pos+2] in (b'\xff\xda', b'\xff\xd9'):
+            output.extend(raw[pos:]);break
+        if raw[pos] != 255 or pos+4 > len(raw):
+            raise AppError('Некорректный JPEG')
+        size = int.from_bytes(raw[pos+2:pos+4], 'big')
+        if size < 2 or pos+2+size > len(raw):
+            raise AppError('Некорректный JPEG')
+        segment = raw[pos:pos+2+size]
+        if not (raw[pos+1] == 225 and raw[pos+4:pos+10] == b'Exif\0\0'):
+            output.extend(segment)
+        pos += 2+size
+    target.write_bytes(output)
+
+
+def rewrite_metadata(source, kind, meta):
+    target = media_path(uid()+('.mp4' if kind == 'video' else '.cover.jpg'))
+    try:
+        if kind == 'video':
+            command(['ffmpeg','-v','error','-y','-i',str(source),'-map','0:v:0','-map','0:a?',
+                     '-c','copy'] + metadata_args(meta) + ['-movflags','+faststart',str(target)])
+        else:
+            jpeg_metadata(source, target, meta)
+        return target
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+
+
+def inspect_metadata(wid):
+    w = load(wid)
+    items = []
+    for p in w['parts']:
+        for kind in ('video','cover'):
+            if not p.get(kind):
+                continue
+            path = media_path(p[kind])
+            tags = json.loads(command(['ffprobe','-v','error','-show_entries','format_tags:stream_tags','-of','json',str(path)]))
+            if kind == 'cover':
+                try:
+                    from PIL import Image
+                    with Image.open(path) as img:
+                        exif = img.getexif()
+                        tags['user_fields'] = {key: bytes(exif[tag]).decode('utf-16le').rstrip('\0')
+                            for tag,key in ((40091,'title'),(40093,'artist'),(40095,'description'),(40092,'comment')) if tag in exif}
+                        tags['exif'] = {str(k):str(v) for k,v in exif.items() if k not in (40091,40092,40093,40095)}
+                except ImportError:
+                    tags['notice'] = 'Просмотр EXIF требует Pillow'
+            items.append({'part':p['index'], 'kind':kind, 'file':path.name, 'tags':tags})
+    return {'items':items}
+
+
+def apply_metadata(wid, body):
+    meta = validate_metadata(body.get('metadata'))
+    with LOCK:
+        w = load(wid)
+        if wid in ACTIVE:
+            raise AppError('Дождитесь завершения обработки')
+        if any(p.get('draft') and p['draft']['status'] != 'local' for p in w['parts']):
+            raise AppError('Публикация уже отправлена в TikTok. Измените метаданные в копии workflow.')
+        created, updates = [], []
+        try:
+            for p in w['parts']:
+                for kind in ('video','cover'):
+                    if p.get(kind):
+                        target = rewrite_metadata(media_path(p[kind]), kind, meta)
+                        created.append(target)
+                        updates.append((p,kind,p[kind],target.name))
+            for p,kind,old,new in updates:
+                p.setdefault('metadata_originals', {}).setdefault(kind, old)
+                p[kind] = new
+            w['file_metadata'] = meta
+            event(w, f'Пользовательские метаданные сохранены; обновлено файлов: {len(updates)}. Исходники сохранены.')
+        except Exception:
+            for path in created:
+                path.unlink(missing_ok=True)
+            raise
+    return {'updated_files':len(updates), 'metadata':meta}
+
+
 def render(w, p):
+    return execute_managed('ffmpeg', 'render', {}, lambda: _render(w, p))
+
+
+def _render(w, p):
     if p['video']:
         return
     if not p['check'] or not p['check'].get('approved'):
         raise AppError(f"Часть {p['index']}: прослушайте и подтвердите произношение перед монтажом")
-    asset = next((a for a in assets() if a['id'] == w['asset_id']), None)
-    if not asset:
-        raise AppError('Выберите видео из медиатеки')
     d = p['duration']
-    captions = subtitles(p)
+    speed = number(w.get('output_speed', 1), .5, 2, 'Скорость итогового видео')
+    final_duration = d / speed
+    captions = subtitles(p, speed)
     with LOCK:
-        p['clip'] = allocate(w, p, asset, d)
+        clip = p.get('clip')
+        if not clip and not p.get('background_replaced'):
+            for revision in reversed(w.get('media_revisions', [])):
+                previous = next((q for q in revision['parts'] if q['id'] == p['id'] and q.get('clip')), None)
+                if previous:
+                    candidate = previous['clip']
+                    if not w.get('asset_id') or candidate['asset_id'] == w['asset_id']:
+                        clip = p['clip'] = dict(candidate)
+                        break
+        asset = next((a for a in assets() if clip and a['id'] == clip['asset_id'] and a.get('file')
+                      and a.get('file_state','available') == 'available'), None)
+        if not asset or (w.get('asset_id') and asset['id'] != w['asset_id']):
+            asset, p['clip'] = choose_background(w, p, d)
         save(w)
     output = media_path(uid() + '.mp4')
     try:
         command(['ffmpeg', '-y', '-ss', str(p['clip']['start']), '-i', str(media_path(asset['file'])),
-                 '-i', str(media_path(p['audio'])), '-t', str(d), '-map', '0:v:0', '-map', '1:a:0',
-                 '-vf', 'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,ass=' + captions.as_posix().replace(':', '\\:'),
+                 '-i', str(media_path(p['audio'])), '-t', str(final_duration), '-map', '0:v:0', '-map', '1:a:0',
+                 '-vf', f'trim=duration={p["clip"]["duration"]},setpts=(PTS-STARTPTS)*{d / p["clip"]["duration"] / speed},scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,ass=' + captions.as_posix().replace(':', '\\:'),
+                 '-af', f'atempo={speed},asetpts=PTS-STARTPTS',
                  '-r', '30', '-c:v', 'libx264', '-preset', 'veryfast', '-threads', '2', '-crf', '22', '-pix_fmt', 'yuv420p',
-                 '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', '-shortest', str(output)])
-        if abs(duration(output) - d) > 1:
+                 '-c:a', 'aac', '-b:a', '192k'] + metadata_args(w.get('file_metadata', {})) +
+                ['-movflags', '+faststart', '-shortest', str(output)])
+        if abs(duration(output) - final_duration) > 1:
             raise AppError('Длительность итогового видео не совпала с озвучкой')
     except Exception:
         output.unlink(missing_ok=True)
-        p['clip'] = None
         save(w)
         raise
     p['video'] = output.name
+    p['video_duration'] = duration(output)
+    p['render_speed'] = speed
     p['subtitles'] = captions.name
-    event(w, f"Часть {p['index']}: видео 1080 × 1920 готово; субтитры вшиты, звук фона удалён")
+    remember_background(p['clip'])
+    event(w, f"Часть {p['index']}: видео 1080 × 1920 готово; скорость {speed:g}×, {p['video_duration']:.1f} с; субтитры вшиты, звук фона удалён")
 
 
 def prepare_draft(w, p):
@@ -803,6 +1243,56 @@ def prepare_draft(w, p):
     if not p['draft']:
         p['draft'] = {'status': 'local', 'caption': p['caption'], 'created': time.time()}
         event(w, f"Часть {p['index']}: локальная публикация подготовлена")
+
+
+BROWSER_LOCK = threading.Lock()
+
+
+def browser_upload(w, p):
+    if p.get('draft') and p['draft'].get('status') != 'local':
+        raise AppError('Эта часть уже отправлялась через API TikTok. Повтор через браузер заблокирован.')
+    previous = p.get('browser_publication') or {}
+    if previous.get('status') in ('draft_saved', 'published'):
+        return
+    if previous.get('status') in ('submitting', 'uncertain'):
+        raise AppError('Результат предыдущей отправки неизвестен. Проверьте TikTok; автоматический повтор заблокирован.')
+    python = ROOT / 'tools/browser/bin/python'
+    if not python.is_file():
+        raise AppError('Браузерный модуль не установлен. Выполните scripts/setup-browser.sh')
+    if not p.get('video') or not media_path(p['video']).is_file():
+        raise AppError('Сначала смонтируйте видео')
+    if not BROWSER_LOCK.acquire(blocking=False):
+        raise AppError('Браузер TikTok занят другим workflow')
+    try:
+        config = w.get('browser_upload', {})
+        job = {'profile': str(DATA / 'tiktok-browser'), 'video': str(media_path(p['video'])),
+               'cover': str(media_path(p['cover'])) if p.get('cover') else '',
+               'caption': p['caption'], 'mode': config.get('mode', 'draft'),
+               'timezone': w.get('publication_plan', {}).get('timezone', 'Europe/Vilnius')}
+        p['browser_publication'] = {'status': 'starting', 'started': time.time(), 'mode': job['mode']}
+        save(w)
+        with subprocess.Popen([str(python), str(ROOT / 'browser_upload.py')], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as process:
+            process.stdin.write(json.dumps(job) + '\n'); process.stdin.flush()
+            for line in process.stdout:
+                try:
+                    result = json.loads(line)
+                except ValueError:
+                    continue
+                if result.get('status') not in ('needs_login','uploading','submitting','uncertain','failed','published','draft_saved'):
+                    continue
+                p['browser_publication'].update(result, updated=time.time())
+                event(w, f"Часть {p['index']}: " + result.get('message', result['status']))
+                if result['status'] == 'submitting':
+                    process.stdin.write('SUBMIT_RECORDED\n'); process.stdin.flush()
+            process.stdin.close()
+            process.wait()
+        if p['browser_publication']['status'] not in ('published','draft_saved'):
+            if p['browser_publication']['status'] == 'submitting':
+                p['browser_publication']['status'] = 'uncertain'
+            raise AppError(p['browser_publication'].get('message', 'Браузерная загрузка прервана'))
+    finally:
+        BROWSER_LOCK.release()
 
 
 def tiktok(payload, endpoint):
@@ -854,10 +1344,10 @@ def refresh_draft(w, p):
 
 
 STAGES = {'generate': generate, 'speech': speech, 'check': check, 'render': render,
-          'draft': prepare_draft, 'upload': upload_draft, 'refresh': refresh_draft}
+          'draft': prepare_draft, 'export': prepare_draft}
 
 
-def store_cover(p, raw):
+def store_cover(p, raw, metadata=None):
     if not 0 < len(raw) <= 8 * 1024 * 1024 or not (raw.startswith(b'\x89PNG\r\n\x1a\n') or raw.startswith(b'\xff\xd8\xff')):
         raise AppError('Нужен PNG или JPEG до 8 МБ')
     source, target = media_path(uid()+'.image'), media_path(uid()+'.cover.jpg')
@@ -866,12 +1356,49 @@ def store_cover(p, raw):
         command(['ffmpeg', '-v', 'error', '-i', str(source), '-vf',
                  'scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=0x101820,setsar=1',
                  '-frames:v', '1', '-q:v', '2', '-y', str(target)])
+        if metadata is not None:
+            tagged = rewrite_metadata(target, 'cover', metadata)
+            target.unlink()
+            target = tagged
         p['cover'] = target.name
     except Exception:
         target.unlink(missing_ok=True)
         raise
     finally:
         source.unlink(missing_ok=True)
+
+
+def upload_narration(wid, pid, raw):
+    if not raw or len(raw) > 50 * 1024 * 1024:
+        raise AppError('Аудиофайл должен быть до 50 МБ')
+    with LOCK:
+        w = load(wid)
+        if wid in ACTIVE:
+            raise AppError('Дождитесь завершения обработки')
+        p = next((p for p in w['parts'] if p['id'] == pid), None)
+        if not p:
+            raise AppError('Часть не найдена')
+        if p.get('draft') and p['draft']['status'] != 'local':
+            raise AppError('Отправленную публикацию нельзя изменить')
+        source = media_path(uid() + '.audio')
+        target = media_path(uid() + '.wav')
+        try:
+            source.write_bytes(raw)
+            command(['ffmpeg', '-v', 'error', '-i', str(source), '-map', '0:a:0',
+                     '-vn', '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', str(target)],
+                    timeout=120)
+            seconds = duration(target)
+            updated = dict(p, audio=target.name, duration=seconds, check=None,
+                           video='', clip=None, draft=None)
+            w['parts'] = [updated if part['id'] == pid else part for part in w['parts']]
+            w['error'] = ''
+            event(w, f"Часть {p['index']}: готовая озвучка загружена, {seconds:.1f} с")
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
+        finally:
+            source.unlink(missing_ok=True)
+        return {'workflow_id': wid, 'part_id': pid, 'audio': target.name, 'duration': seconds}
 
 
 def upload_cover(wid, pid, raw):
@@ -882,7 +1409,7 @@ def upload_cover(wid, pid, raw):
         p = next((p for p in w['parts'] if p['id'] == pid), None)
         if not p:
             raise AppError('Часть не найдена')
-        store_cover(p, raw)
+        store_cover(p, raw, w.get('file_metadata'))
         event(w, f"Часть {p['index']}: пользовательская обложка загружена")
         return {'workflow_id': wid, 'part_id': pid, 'cover': p['cover']}
 
@@ -899,9 +1426,13 @@ def export_materials(wid, open_folder=False):
                     files.append((f"part-{p['index']:02d}/{name}", media_path(p[key])))
         if w['voice'].get('reference_file'):
             files.append(('voice-reference.wav', media_path(w['voice']['reference_file'])))
-        asset = next((a for a in assets() if a['id'] == w['asset_id']), None)
-        if asset:
-            files.append(('background'+Path(asset['file']).suffix, media_path(asset['file'])))
+        background_ids = {p['clip']['asset_id'] for p in w['parts'] if p.get('clip')}
+        if w.get('asset_id'):
+            background_ids.add(w['asset_id'])
+        for asset in assets():
+            if asset['id'] in background_ids:
+                name = 'background' if len(background_ids) == 1 else 'background-'+asset['id']
+                files.append((name+Path(asset['file']).suffix, media_path(asset['file'])))
         snapshot = {'title': w['title'], 'prompt': w['prompt'], 'seconds': w['seconds'], 'voice': w['voice'],
                     'parts': [{k:v for k,v in p.items() if k not in ('speech_progress','timing')} for p in w['parts']]}
         for _, source in files:
@@ -967,7 +1498,7 @@ def prepare_chat_job(wid, kind):
         snapshot = chat_snapshot(w, kind)
         jobs = w.setdefault('chat_jobs', {})
         old = jobs.get(kind)
-        if old and old['status'] == 'waiting' and old['snapshot'] == snapshot:
+        if kind == 'story' and old and old['status'] == 'waiting' and old['snapshot'] == snapshot:
             return w
         limits = story_limits(w)
         if kind == 'story':
@@ -979,13 +1510,86 @@ def prepare_chat_job(wid, kind):
         else:
             prompt = ('Создай отдельную обложку 9:16, 1080×1920, для КАЖДОЙ части этой истории. '
                       'Общий визуальный стиль и постоянная внешность персонажей; разные сцены. '
-                      'Выразительная композиция, короткий читаемый русский заголовок, номер части, важные детали ближе к центру. '
-                      'Не выдавай коллаж. Используй инструмент генерации изображений.\n' +
+                      'Композиция с запасом для обрезки превью: все смысловые элементы собери в центральной области '
+                      'x=100–980, y=420–1500 на холсте 1080×1920. Это выбранный запас композиции для разных превью. '
+                      'Полностью помести головы персонажей, включая макушки и подбородки, в область y=450–1050. '
+                      'Используй средний план с пространством над головами. '
+                      'Короткий крупный русский заголовок в 1–2 строки размести в области y=1080–1340, '
+                      'номер части — сразу под заголовком в области y=1370–1470. '
+                      'Сохрани читаемость номера в маленьком превью. Между лицами и текстом оставь зазор. '
+                      'Верхние 420 и нижние 420 пикселей заполни продолжением фона. '
+                      'Проверь, что лица целиком, заголовок и номер одновременно помещаются в центральный квадрат '
+                      '1080×1080 (y=420–1500). При нехватке места уменьши персонажей и сократи заголовок. '
+                      'Создай одну цельную сцену для каждой части. Используй инструмент генерации изображений.\n' +
                       json.dumps(snapshot, ensure_ascii=False))
+        if old and old['status'] == 'waiting' and old['snapshot'] == snapshot:
+            old['prompt'] = prompt
+            save(w)
+            return w
         jobs[kind] = {'id': uid(), 'kind': kind, 'status': 'waiting', 'created': time.time(),
                       'snapshot': snapshot, 'prompt': prompt}
         event(w, 'Задание для ChatGPT подготовлено: ' + ('история' if kind == 'story' else 'обложки') + '. Ожидает команды в чате.')
         return w
+
+
+def prepared_cover_directory(wid):
+    load(wid)
+    folder = ROOT / 'output' / 'generated-covers' / wid
+    if folder.resolve() != folder or not folder.resolve().is_relative_to(ROOT):
+        raise AppError('Недопустимый каталог подготовленных обложек')
+    return folder
+
+
+def prepared_covers(wid):
+    folder = prepared_cover_directory(wid)
+    return {'workflow_id': wid, 'files': [{'filename':p.name, 'bytes':p.stat().st_size}
+             for p in sorted(folder.glob('*')) if p.is_file() and not p.is_symlink()
+             and p.suffix.lower() in ('.png','.jpg','.jpeg') and p.stat().st_size <= 8 * 1024 * 1024]}
+
+
+def import_prepared_covers(wid, body):
+    with LOCK:
+        w = load(wid)
+        if wid in ACTIVE:
+            raise AppError('Дождитесь завершения обработки')
+        job = w.get('chat_jobs', {}).get('covers')
+        if not job or job['id'] != body.get('job_id') or job['status'] != 'waiting':
+            raise AppError('Задание больше не ожидает обложки')
+        if job['snapshot'] != chat_snapshot(w, 'covers'):
+            raise AppError('История изменилась. Подготовьте новое задание обложек.')
+        items = body.get('items')
+        if not isinstance(items, list) or not 1 <= len(items) <= len(w['parts']):
+            raise AppError('Укажите подготовленные обложки частей')
+        folder, sources, seen = prepared_cover_directory(wid), [], set()
+        for item in items:
+            if not isinstance(item, dict) or set(item) != {'part_id','filename'}:
+                raise AppError('Укажите part_id и filename')
+            part = next((p for p in w['parts'] if p['id'] == item['part_id']), None)
+            name = item['filename']
+            if not part or part['id'] in seen:
+                raise AppError('Часть не найдена или указана повторно')
+            if not isinstance(name, str) or Path(name).name != name or name.startswith('.') or Path(name).suffix.lower() not in ('.png','.jpg','.jpeg'):
+                raise AppError('Нужно имя PNG/JPEG без пути')
+            source = folder / name
+            if source.is_symlink() or not source.is_file() or source.stat().st_size > 8 * 1024 * 1024:
+                raise AppError('Подготовленный файл недоступен: ' + name)
+            seen.add(part['id'])
+            sources.append((part, source))
+        created = []
+        try:
+            for part, source in sources:
+                store_cover(part, source.read_bytes(), w.get('file_metadata'))
+                created.append(media_path(part['cover']))
+            job['completed_parts'] = sorted(set(job.get('completed_parts', [])) | seen)
+            job['status'] = 'completed' if len(job['completed_parts']) == len(w['parts']) else 'waiting'
+            job['updated'] = time.time()
+            event(w, f'Подготовленные обложки сохранены: {len(sources)}; всего {len(job["completed_parts"])}/{len(w["parts"])}')
+        except Exception:
+            for path in created:
+                path.unlink(missing_ok=True)
+            raise
+        return {'workflow_id':wid, 'status':job['status'], 'saved':[
+            {'part_id':p['id'], 'index':p['index'], 'cover':p['cover']} for p,_ in sources]}
 
 
 def complete_chat_job(wid, body):
@@ -1024,7 +1628,7 @@ def complete_chat_job(wid, body):
                 raw = base64.b64decode(body.get('image_base64', ''), validate=True)
             except (ValueError, TypeError, binascii.Error):
                 raise AppError('Нужен PNG или JPEG в base64 без префикса data:') from None
-            store_cover(p, raw)
+            store_cover(p, raw, w.get('file_metadata'))
             completed = set(job.get('completed_parts', [])) | {p['id']}
             job['completed_parts'] = sorted(completed)
             job['status'] = 'completed' if len(completed) == len(w['parts']) else 'waiting'
@@ -1034,17 +1638,82 @@ def complete_chat_job(wid, body):
         return w
 
 
-def start(wid, stage, ids=None):
+def finish_creation_export(w):
+    for p in w['parts']:
+        p['caption'] = creation_export.caption(p['caption'], w['prompt'] + ' ' + p['text'])
+        if p.get('draft') and p['draft'].get('status') == 'local':
+            p['draft']['caption'] = p['caption']
+    try:
+        w['creation_export'] = creation_export.bundle(ROOT / 'export', w, media_path)
+    except ValueError as exc:
+        raise AppError(str(exc)) from None
+    event(w, 'Видео и описания готовы: ' + w['creation_export'])
+
+
+def start(wid, stage, ids=None, repeat=False):
+    with RUNTIME_LOCK:
+        return _start(wid, stage, ids, repeat)
+
+
+def _start(wid, stage, ids=None, repeat=False):
+    if stage in ('upload','refresh','browser_upload'):
+        raise AppError('Публикация в TikTok удалена. Используйте локальный экспорт.')
     if stage not in STAGES and stage not in ('pipeline', 'repair_story'):
         raise AppError('Неизвестный этап')
     with LOCK:
         w = load(wid)
         if wid in ACTIVE:
             raise AppError('Workflow уже выполняется')
-        if stage in ('generate', 'pipeline') and not w['parts'] and w.get('story_provider') == 'chatgpt':
+        if not isinstance(repeat, bool) or (repeat and (stage not in ('generate', 'speech', 'render') or ids is not None)):
+            raise AppError('Повтор доступен для истории, озвучки или монтажа целиком')
+        if repeat:
+            if not w['parts']:
+                raise AppError('Сначала выполните этап')
+            if stage == 'render' and not all(p.get('audio') and (p.get('check') or {}).get('approved') for p in w['parts']):
+                raise AppError('Перед повторным монтажом завершите озвучку и проверку')
+            if stage == 'speech':
+                w.setdefault('media_revisions', []).append({
+                    'time': time.time(), 'voice': json.loads(json.dumps(w['voice'])),
+                    'parts': json.loads(json.dumps(w['parts'])),
+                    'creation_export': w.get('creation_export')})
+                if 'pending_voice' in w:
+                    w['voice'] = w.pop('pending_voice')
+                w['automatic_review'] = True
+            if stage == 'generate':
+                w['story_revisions'] = (w.get('story_revisions', []) + [{'time': time.time(), 'parts': json.loads(json.dumps(w['parts']))}])[-5:]
+                w['parts'] = []
+                w.pop('generation_drafts', None)
+                w.pop('chat_jobs', None)
+            else:
+                for p in w['parts']:
+                    if p.get('video'):
+                        p.setdefault('render_revisions', []).append({'video': p['video'], 'speed': p.get('render_speed', 1), 'time': time.time()})
+                    if stage == 'speech':
+                        if p.get('audio'):
+                            p.setdefault('speech_revisions', []).append({
+                                'audio': p['audio'], 'check': p.get('check'),
+                                'duration': p.get('duration'), 'time': time.time()})
+                        p.update(audio='', check=None)
+                        for key in ('duration', 'speech_progress'):
+                            p.pop(key, None)
+                    p.update(video='', draft=None)
+                    for key in ('subtitles', 'video_duration', 'render_speed'):
+                        p.pop(key, None)
+            w.pop('creation_export', None)
+            w['error'] = ''
+            event(w, 'Повтор этапа: ' + ('история; предыдущая версия сохранена' if stage == 'generate' else 'озвучка' if stage == 'speech' else 'монтаж; озвучка сохранена'))
+        if stage == 'pipeline' and len(w['parts']) == w['count'] and all(p.get('video') and p.get('draft') for p in w['parts']):
+            finish_creation_export(w)
+            return w | {'run_status': 'already_prepared', 'run_message': 'Готово: видео и descriptions.txt собраны в export. Публикуйте самостоятельно.'}
+        if stage == 'generate' and not w['parts'] and w.get('story_provider') == 'chatgpt':
             return prepare_chat_job(wid, 'story')
         if ids is not None and (not isinstance(ids, list) or not ids or not set(ids) <= {p['id'] for p in w['parts']}):
             raise AppError('Укажите существующие части')
+        if stage == 'pipeline':
+            w['automatic_review'] = True
+            w['browser_upload'] = {'enabled': False, 'mode': 'draft'}
+            if not w['parts']:
+                w['story_provider'] = 'local'
         w.update(running=True, error='', stage=stage)
         ACTIVE.add(wid)
         save(w)
@@ -1063,13 +1732,27 @@ def start(wid, stage, ids=None):
                         raise AppError('Сначала создайте историю')
                 if stage == 'pipeline' and any(story_timing(w, p['text'])['status'] != 'ok' for p in w['parts']):
                     raise AppError('Объём текста не соответствует длительности. Сначала нажмите «Исправить длину частей» или отредактируйте текст.')
-                for step in (['speech', 'check', 'render', 'draft'] if stage == 'pipeline' else [stage]):
+                review_failures = []
+                for step in (['speech', 'check', 'render', 'draft'] if stage == 'pipeline' or (repeat and stage == 'speech') else ['render', 'draft'] if repeat and stage == 'render' else [stage]):
                     for p in w['parts']:
                         if ids is not None and p['id'] not in ids:
                             continue
                         w['stage'] = step
                         save(w)
                         STAGES[step](w, p)
+                        if step == 'check' and w.get('automatic_review', True):
+                            review = p.get('check') or {}
+                            if not review.get('passed') or not review.get('words') or not math.isfinite(review.get('wer', float('inf'))) or review['wer'] > settings()['wer_threshold']:
+                                review['approved'] = False
+                                review_failures.append(str(p['index']))
+                                save(w)
+                                continue
+                            review.update(approved=True, approval_source='asr', reviewed_at=time.time())
+                            event(w, f"Часть {p['index']}: автоматическая проверка ASR пройдена")
+                    if step == 'check' and review_failures:
+                        raise AppError('Автоматическая проверка не пройдена для частей: ' + ', '.join(review_failures) + '; проверьте озвучку')
+                if (stage in ('pipeline','export','draft') or (repeat and stage in ('speech', 'render'))) and all(p.get('video') for p in w['parts']):
+                    finish_creation_export(w)
                 event(w, 'Выбранные этапы завершены')
         except Exception as e:
             w['error'] = str(e) if isinstance(e, AppError) else 'Неожиданный ответ сервиса. Проверьте конфигурацию и повторите этап.'
@@ -1083,28 +1766,87 @@ def start(wid, stage, ids=None):
     return w
 
 
+def configure_publication(w, body):
+    timezone = body.get('timezone', 'Europe/Vilnius')
+    slots = body.get('slots', ['18:00', '20:00'])
+    try:
+        schedule = publishing.plan(w['count'], timezone, slots)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise AppError('Некорректный часовой пояс или время публикации: ' + str(exc)) from None
+    if any(p.get('browser_publication') for p in w['parts']):
+        raise AppError('Расписание уже используется браузерной публикацией')
+    w['publication_plan'] = {'timezone': timezone, 'slots': slots, 'schedule': schedule,
+                             'created': time.time(), 'basis': 'configured_slots'}
+    event(w, 'Расписание подготовлено. Время указано в ' + timezone)
+
+
 def edit(wid, body):
+    if any(k in body for k in ('browser_upload','publication_plan')):
+        raise AppError('Публикация в TikTok удалена. Используйте локальный экспорт.')
+    with SOURCE_LOCK:
+        return _edit(wid, body)
+
+
+def _edit(wid, body):
     with LOCK:
         w = load(wid)
         if wid in ACTIVE:
             raise AppError('Дождитесь завершения обработки')
+        sent = [p for p in w['parts'] if p.get('browser_publication', {}).get('status') in
+                ('submitting', 'uncertain', 'draft_saved', 'published')]
+        media_changes = {'output_speed','voice','voice_profile_id','asset_id','story_parts'} & body.keys()
+        part_change = any(p['id'] == body.get('part_id') for p in sent) and bool({'text','caption','reset_audio'} & body.keys())
+        if sent and (media_changes or part_change):
+            raise AppError('Часть уже отправлена через браузер или ожидает подтверждения. Используйте копию workflow для изменения материалов.')
+        if 'browser_upload' in body:
+            config = body['browser_upload']
+            if not isinstance(config, dict) or not isinstance(config.get('enabled'), bool) or config.get('mode') not in ('draft', 'publish_now'):
+                raise AppError('Выберите режим браузерной загрузки')
+            w['browser_upload'] = {'enabled': config['enabled'], 'mode': config['mode']}
+        if 'publication_plan' in body:
+            configure_publication(w, body['publication_plan'])
+        if 'automatic_review' in body:
+            if not isinstance(body['automatic_review'], bool):
+                raise AppError('Автоматическая проверка должна быть включена или выключена')
+            w['automatic_review'] = body['automatic_review']
+        if 'output_speed' in body:
+            speed = number(body['output_speed'], .5, 2, 'Скорость итогового видео')
+            if speed != w.get('output_speed', 1):
+                if any(p.get('draft') and p['draft']['status'] != 'local' for p in w['parts']):
+                    raise AppError('Публикация уже отправлена. Измените скорость в копии workflow.')
+                for p in w['parts']:
+                    if p.get('video'):
+                        p.setdefault('render_revisions', []).append({'video':p['video'], 'speed':p.get('render_speed',1), 'time':time.time()})
+                    p.update(video='', draft=None)
+                    for key in ('subtitles','video_duration','render_speed'):
+                        p.pop(key, None)
+                w['output_speed'] = speed
+                event(w, f'Скорость итогового видео: {speed:g}×. Запустите монтаж; озвучка и проверка сохранены.')
         if 'story_provider' in body:
             if body['story_provider'] not in ('local', 'chatgpt'):
                 raise AppError('Неизвестный генератор истории')
             w['story_provider'] = body['story_provider']
         if 'asset_id' in body:
-            if body['asset_id'] and body['asset_id'] not in {a['id'] for a in assets()}:
+            if body['asset_id'] and not any(a['id']==body['asset_id'] and a.get('file') and a.get('file_state','available')=='available' for a in assets()):
                 raise AppError('Видео не найдено')
-            if any(p['video'] for p in w['parts']):
-                raise AppError('Фон уже использован в монтаже. Создайте копию workflow для другого фона.')
+            if w.get('asset_id') != body['asset_id']:
+                for p in w['parts']:
+                    if p.get('video'):
+                        p.setdefault('render_revisions', []).append({
+                            'video': p['video'], 'speed': p.get('render_speed', 1), 'time': time.time()})
+                    p.update(video='', draft=None, clip=None, background_replaced=True)
+                    for key in ('subtitles', 'video_duration', 'render_speed'):
+                        p.pop(key, None)
+                w.pop('creation_export', None)
             w['asset_id'] = body['asset_id']
         if 'voice_profile_id' in body:
-            if any(p['audio'] for p in w['parts']):
-                raise AppError('Озвучка уже создана. Выберите другой голос в копии workflow.')
+            target = {} if any(p['audio'] for p in w['parts']) else w
             if body['voice_profile_id']:
-                assign_voice(w, body['voice_profile_id'])
+                assign_voice(target, body['voice_profile_id'])
             else:
-                w['voice'] = {k: settings()[k] for k in ('voice', 'speed', 'instructions')}
+                target['voice'] = {k: settings()[k] for k in ('voice', 'speed', 'instructions')}
+            if target is not w:
+                w['pending_voice'] = target['voice']
         if 'voice' in body:
             if any(p['audio'] for p in w['parts']):
                 raise AppError('Озвучка уже создана. Для другого голоса создайте новый workflow.')
@@ -1156,6 +1898,10 @@ def clone(wid):
         w = create({k: old[k] for k in ('title', 'prompt', 'count', 'seconds', 'category')} | {'title': old['title'][:125] + ' · копия'})
         w['voice'] = old['voice'].copy()
         w['story_provider'] = old.get('story_provider', 'local')
+        w['output_speed'] = old.get('output_speed', 1)
+        w['automatic_review'] = old.get('automatic_review', True)
+        if 'file_metadata' in old:
+            w['file_metadata'] = old['file_metadata'].copy()
         w['asset_id'] = old['asset_id']
         for p in old['parts']:
             w['parts'].append({k: p[k] for k in ('index', 'title', 'text', 'caption')} |
@@ -1191,6 +1937,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.same_origin()
             path = urllib.parse.urlparse(self.path).path
+            if path == '/api/capabilities':
+                return self.send_json({'project_deletion':True,'repeat_stages':True})
             if path == '/api/state':
                 items = workflows()
                 for w in items:
@@ -1211,10 +1959,36 @@ class Handler(BaseHTTPRequestHandler):
                             v['progress'] = json.loads(media_path(v['progress_file']).read_text())
                         except (OSError, ValueError):
                             pass
-                return self.send_json({'workflows': items, 'assets': assets(), 'transfers': transfers(), 'voices': voice_items, 'settings': settings(),
-                                      'csrf': SESSION, 'active': list(ACTIVE), 'dependencies':
+                library = assets()
+                for a in library:
+                    if a.get('category') in ('repair','unboxing'):
+                        a['usage'] = background_usage(a)
+                return self.send_json({'workflows': items, 'assets': library, 'transfers': transfers(), 'voices': voice_items, 'settings': public_settings(settings()),
+                                      'clip_workflows': clip_workflow_state(), 'runtime': RUNTIME.snapshot() if RUNTIME else None, 'csrf': SESSION, 'active': list(ACTIVE), 'dependencies':
                                       {k: bool(shutil.which(k)) for k in ('ffmpeg', 'ffprobe', 'yt-dlp')},
-                                      'tiktok_configured': bool(os.environ.get('TIKTOK_ACCESS_TOKEN'))})
+                                      'manual_export_only': True})
+            descriptions_match = re.fullmatch(r'/api/clip-workflows/([a-f0-9]{16})/descriptions', path)
+            if descriptions_match:
+                from smart_clips import clip_description_text
+                wid = descriptions_match[1]
+                w = ClipStore(DATA).load(wid)
+                if not w.get('selected') and not w.get('outputs'):
+                    raise AppError('Сначала сохраните выбор клипов')
+                blob = clip_description_text(w).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/plain; charset=utf-8')
+                self.send_header('Content-Disposition', 'attachment; filename="descriptions.txt"')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(blob)))
+                self.end_headers()
+                self.wfile.write(blob)
+                return
+            metadata_match = re.fullmatch(r'/api/workflows/([a-f0-9]{16})/metadata', path)
+            if metadata_match:
+                return self.send_json(inspect_metadata(metadata_match[1]))
+            prepared_match = re.fullmatch(r'/api/workflows/([a-f0-9]{16})/prepared-covers', path)
+            if prepared_match:
+                return self.send_json(prepared_covers(prepared_match[1]))
             if path.startswith('/media/'):
                 file = media_path(urllib.parse.unquote(path[7:]))
             else:
@@ -1264,6 +2038,14 @@ class Handler(BaseHTTPRequestHandler):
                 raise AppError('Обновите страницу: сессия устарела')
             length = int(self.headers.get('Content-Length', 0))
             path = urllib.parse.urlparse(self.path).path
+            audio_match = re.fullmatch(r'/api/workflows/([a-f0-9]{16})/parts/([a-f0-9]{16})/audio', path)
+            if audio_match:
+                if not 0 < length <= 50 * 1024 * 1024:
+                    raise AppError('Аудиофайл должен быть до 50 МБ')
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise AppError('Загрузка аудио прервана')
+                return self.send_json(upload_narration(audio_match[1], audio_match[2], raw))
             cover_match = re.fullmatch(r'/api/workflows/([a-f0-9]{16})/parts/([a-f0-9]{16})/cover', path)
             if cover_match:
                 if not 0 < length <= 8 * 1024 * 1024:
@@ -1291,10 +2073,10 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     source.unlink(missing_ok=True)
             if path == '/api/assets/upload':
-                if not 0 < length <= 1024 ** 3:
-                    raise AppError('Файл должен быть не больше 1 ГБ')
+                if not 0 < length <= 2 * 1024 ** 3:
+                    raise AppError('Файл должен быть не больше 2 ГБ')
                 category = self.headers.get('X-Category', 'unboxing')
-                if category not in ('unboxing', 'repair'):
+                if category not in ('unboxing', 'repair', 'clips'):
                     raise AppError('Неизвестная категория')
                 name = urllib.parse.unquote(self.headers.get('X-Filename', 'video.mp4'))
                 ext = Path(name).suffix.lower()
@@ -1339,12 +2121,88 @@ class Handler(BaseHTTPRequestHandler):
             vm = re.fullmatch(r'/api/voices/([a-f0-9]{16})/preview', path)
             if vm:
                 return self.send_json(preview_voice(vm[1], body), 202)
+            if path == '/api/clip-workflows':
+                with SOURCE_LOCK:
+                    return self.send_json(ClipStore(DATA).create(body), 201)
+            delete_project = re.fullmatch(r'/api/projects/(stories|clips)/([a-f0-9]{16})/delete',path)
+            if delete_project:
+                from project_deletion import ProjectDeleter
+                kind,wid=delete_project.groups()
+                with RUNTIME_LOCK,SOURCE_LOCK,LOCK:
+                    if kind=='stories' and wid in ACTIVE:raise AppError('Дождитесь завершения workflow')
+                    return self.send_json(ProjectDeleter(ClipStore(DATA),ROOT).delete(kind,wid,body.get('delete_files',False),body.get('confirmed',False)))
+            chat_clip_match = re.fullmatch(r'/api/clip-workflows/([a-f0-9]{16})/chat/(prepare|window|submit|complete|cancel|apply|provider)', path)
+            if chat_clip_match:
+                from clip_chat import ClipChatService
+                service=ClipChatService(ClipStore(DATA));wid,action=chat_clip_match.groups()
+                if action=='prepare':result=service.prepare(wid)
+                elif action=='provider':result=service.provider(wid,body.get('analysis_provider'))
+                elif action=='window':result=service.read_window(wid,body.get('job_id'),body.get('index'))
+                elif action=='submit':result=service.submit(wid,body.get('job_id'),body.get('index'),body.get('candidates'))
+                elif action=='complete':result=service.complete(wid,body.get('job_id'))
+                elif action=='apply':result=service.apply(wid,body.get('job_id'),body.get('items'))
+                else:result=service.cancel(wid,body.get('job_id'))
+                return self.send_json(result)
+            open_clips = re.fullmatch(r'/api/clip-workflows/([a-f0-9]{16})/open-folder', path)
+            if open_clips:
+                with RUNTIME_LOCK, SOURCE_LOCK:
+                    w = ClipStore(DATA).load(open_clips[1])
+                    if w.get('running'):
+                        raise AppError('Дождитесь завершения обработки')
+                    result = clip_controller().export(w['id'])
+                    result['opened'] = False
+                    if shutil.which('xdg-open'):
+                        subprocess.Popen(['xdg-open', result['path']], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        result['opened'] = True
+                return self.send_json(result)
+            clip_match = re.fullmatch(r'/api/clip-workflows/([a-f0-9]{16})/(run|select|export|render-options)', path)
+            if clip_match:
+                wid, action = clip_match.groups()
+                controller = clip_controller()
+                if action == 'run':
+                    return self.send_json(controller.start(wid, body.get('stage', 'pipeline')), 202)
+                if action == 'render-options':
+                    return self.send_json(controller.render_options(wid, body))
+                if action == 'select':
+                    return self.send_json(controller.select(wid, body.get('items')))
+                return self.send_json(controller.start(wid, 'export'), 202)
+            delete_match = re.fullmatch(r'/api/clip-sources/([a-f0-9]{16})/delete', path)
+            if delete_match:
+                return self.send_json(SourceManager(ClipStore(DATA), ROOT / 'export' / 'smart-clips').delete_source(
+                    delete_match[1], body.get('mode'), body.get('confirmed', False)))
             if path == '/api/workflows':
                 return self.send_json(create(body), 201)
-            if path == '/api/settings':
-                return self.send_json(update_settings(body))
+            if path in ('/api/runtime/settings', '/api/settings'):
+                with RUNTIME_LOCK:
+                    if runtime_busy(): raise AppError('Дождитесь завершения активных операций')
+                    result = update_settings({'runtime': body} if path.endswith('/runtime/settings') else body)
+                    if RUNTIME is not None: reconfigure_runtime()
+                    result = public_settings(result)
+                return self.send_json(result['runtime'] if path.endswith('/runtime/settings') else result)
             if path == '/api/assets/download':
                 return self.send_json(download_asset(body))
+            cancel_match = re.fullmatch(r'/api/transfers/([a-f0-9]{16})/cancel', path)
+            if cancel_match:
+                return self.send_json(cancel_transfer(cancel_match[1]))
+            metadata_match = re.fullmatch(r'/api/workflows/([a-f0-9]{16})/metadata', path)
+            if metadata_match:
+                return self.send_json(apply_metadata(metadata_match[1], body))
+            prepared_match = re.fullmatch(r'/api/workflows/([a-f0-9]{16})/prepared-covers', path)
+            if prepared_match:
+                return self.send_json(import_prepared_covers(prepared_match[1], body))
+            creation_match = re.fullmatch(r'/api/workflows/([a-f0-9]{16})/export', path)
+            if creation_match:
+                with LOCK:
+                    w = load(creation_match[1])
+                    if w['id'] in ACTIVE:
+                        raise AppError('Дождитесь завершения обработки')
+                    w['creation_export'] = creation_export.bundle(ROOT / 'export', w, media_path)
+                    save(w)
+                opened = False
+                if body.get('open_folder') and shutil.which('xdg-open'):
+                    subprocess.Popen(['xdg-open', w['creation_export']], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    opened = True
+                return self.send_json({'path': w['creation_export'], 'opened': opened})
             folder_match = re.fullmatch(r'/api/workflows/([a-f0-9]{16})/materials', path)
             if folder_match:
                 return self.send_json(export_materials(folder_match[1], body.get('open_folder') is True))
@@ -1368,7 +2226,7 @@ class Handler(BaseHTTPRequestHandler):
                 if m['action'] == 'clone':
                     return self.send_json(clone(m[1]), 201)
                 return self.send_json(edit(m[1], body) if m['action'] == 'edit'
-                                      else start(m[1], body.get('stage'), body.get('part_ids')))
+                                      else start(m[1], body.get('stage'), body.get('part_ids'), body.get('repeat', False)))
             return self.send_json({'error': 'Маршрут не найден'}, 404)
         except (AppError, ValueError, TypeError) as e:
             self.send_json({'error': str(e)}, 400)
@@ -1378,14 +2236,78 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({'error': 'Ошибка сервера. Проверьте входные данные и доступность медиа.'}, 500)
 
 
-if __name__ == '__main__':
+def clip_workflow_state():
+    rows = ClipStore(DATA).list()
+    for w in rows:
+        if w.get('chat_analysis'):
+            job=w['chat_analysis']
+            preview=[v for result in job.get('results',{}).values() for v in result['candidates']]
+            w['chat_analysis']={k:v for k,v in job.items() if k not in ('windows','results')}
+            w['chat_analysis']['preview']=sorted(preview,key=lambda v:-v['score'])[:w['options']['max_candidates']*3]
+    if CLIPS is not None and CLIPS.store.data == DATA:
+        for w in rows:
+            if w['id'] in CLIPS.errors:
+                w.update(running=False, status='failed', error=CLIPS.errors[w['id']])
+    return rows
+
+
+def clip_controller():
+    with RUNTIME_LOCK:
+        return _clip_controller()
+
+
+def _clip_controller():
+    global CLIPS
+    if CLIPS is None or CLIPS.store.data != DATA or CLIPS.manager is not RUNTIME and RUNTIME is not None:
+        manager = RUNTIME or runtime_app.build_runtime(ROOT, DATA, settings(), request, command)
+        CLIPS = ClipController(ClipStore(DATA), manager, media_path, ROOT / 'export' / 'smart-clips', command, admission_lock=RUNTIME_LOCK)
+    return CLIPS
+
+
+def runtime_busy():
+    return RUNTIME_USERS > 0 or (RUNTIME is not None and (RUNTIME.snapshot()['queue']['active'] or RUNTIME.snapshot()['queue']['waiting'])) or any(w.get('running') for w in workflows()+ClipStore(DATA).list()) or any(v.get('status')=='running' for v in voices())
+
+
+def reconfigure_runtime():
+    with RUNTIME_LOCK:
+        if runtime_busy(): raise AppError('Дождитесь завершения активных операций')
+        return _reconfigure_runtime()
+
+
+def _reconfigure_runtime():
+    global RUNTIME, CLIPS
+    if CLIPS is not None:
+        CLIPS.close()
+        CLIPS = None
+    if RUNTIME is not None:
+        RUNTIME.close()
+    RUNTIME = runtime_app.build_runtime(ROOT, DATA, settings(), request, command)
+    RUNTIME.start()
+
+
+def main():
+    global RUNTIME
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=8787)
     args = parser.parse_args()
     init()
     server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
-    print(f'TT Factory: http://127.0.0.1:{args.port}', flush=True)
+    def shutdown(signum, frame):
+        raise KeyboardInterrupt()
+    signal.signal(signal.SIGTERM, shutdown)
     try:
+        reconfigure_runtime()
+        print(f'TT Factory: http://127.0.0.1:{args.port}', flush=True)
         server.serve_forever()
     except KeyboardInterrupt:
+        pass
+    finally:
+        if CLIPS is not None:
+            CLIPS.close()
+        if RUNTIME is not None:
+            RUNTIME.close()
         server.server_close()
+
+
+if __name__ == '__main__':
+    main()

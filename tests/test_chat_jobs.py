@@ -21,7 +21,7 @@ class ChatJobsTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def story(self):
-        w = app.start(self.w['id'], 'pipeline')
+        w = app.start(self.w['id'], 'generate')
         job = w['chat_jobs']['story']
         return {'kind':'story', 'job_id':job['id'], 'parts':[
             {'title':f'Часть {i+1}', 'text':' '.join(['слово']*198), 'caption':'#история'} for i in range(2)]}

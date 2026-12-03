@@ -84,5 +84,107 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(app.transfers()[0]['status'],'failed')
         self.assertEqual(app.transfers()[0]['error'],'Нет видеодорожки')
 
+    def test_cancel_stops_active_download_and_removes_partial_files(self):
+        import threading
+        started, stopped = threading.Event(), threading.Event()
+        class Output:
+            def __iter__(self):
+                started.set()
+                stopped.wait(3)
+                return iter([])
+            def close(self): pass
+        class Process:
+            def __init__(self,args,**kwargs):
+                target=Path(args[args.index('-o')+1])
+                target.with_suffix('.mp4.part').write_bytes(b'partial')
+                self.stdout=Output()
+            def poll(self): return -9 if stopped.is_set() else None
+            def wait(self): return -9
+            def kill(self): stopped.set()
+        errors=[]
+        def work():
+            try: app.download_asset({'url':'https://example.com/v','transfer_id':'c'*16})
+            except app.AppError as exc: errors.append(str(exc))
+        with patch.object(app.subprocess,'Popen',Process):
+            thread=threading.Thread(target=work);thread.start()
+            self.assertTrue(started.wait(2))
+            try: app.cancel_transfer('c'*16)
+            finally: stopped.set();thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(app.transfers()[0]['status'],'cancelled')
+        self.assertEqual(list((app.DATA/'media').iterdir()),[])
+        app.download_progress('c'*16,'TT_PROGRESS:{"downloaded_bytes":100}')
+        self.assertEqual(app.transfers()[0]['status'],'cancelled')
+        app.init()
+        self.assertEqual(app.transfers()[0]['status'],'cancelled')
+
+    def test_cancel_during_validation_rolls_back_asset_and_does_not_report_success(self):
+        import threading
+        checking, release = threading.Event(), threading.Event()
+        def inspect(path,title,category):
+            with app.db() as con:
+                con.execute('INSERT INTO assets VALUES (?,?)', ('incoming',json.dumps({'id':'incoming'})))
+            checking.set();release.wait(3)
+            return {'id':'incoming','name':title}
+        errors=[]
+        def work():
+            try: app.download_asset({'url':'https://example.com/v','transfer_id':'d'*16})
+            except app.AppError as exc: errors.append(str(exc))
+        with patch.object(app.subprocess,'Popen',self.process()),patch.object(app,'make_asset',side_effect=inspect):
+            thread=threading.Thread(target=work);thread.start()
+            self.assertTrue(checking.wait(2))
+            try: app.cancel_transfer('d'*16)
+            finally: release.set();thread.join(3)
+        self.assertTrue(errors)
+        self.assertEqual(app.assets(),[])
+        self.assertEqual(app.transfers()[0]['status'],'cancelled')
+
+    def test_finished_download_cannot_be_cancelled_or_deleted(self):
+        t=app.create_transfer(None,'Finished','url')
+        app.update_transfer(t['id'],status='ready',asset_id='kept')
+        self.assertEqual(app.cancel_transfer(t['id'])['status'],'ready')
+        self.assertEqual(app.transfers()[0]['asset_id'],'kept')
+
+    def test_cancel_kills_real_loader_and_child_process(self):
+        import os
+        import sys
+        import threading
+        real_popen=app.subprocess.Popen
+        started=threading.Event()
+        processes=[]
+        child_ids=[]
+        progress=app.download_progress
+        def report(tid,line):
+            progress(tid,line);started.set()
+        def spawn(args,**kwargs):
+            target=Path(args[args.index('-o')+1])
+            code=('import subprocess,sys,time;from pathlib import Path;'
+                  'p=subprocess.Popen([sys.executable,"-c","import time;time.sleep(60)"]);'
+                  'Path(sys.argv[1]).write_text(str(p.pid));'
+                  'print(\'TT_PROGRESS:{"downloaded_bytes":1}\',flush=True);time.sleep(60)')
+            marker=target.with_suffix('.pid')
+            process=real_popen([sys.executable,'-u','-c',code,str(marker)],**kwargs)
+            processes.append((process,marker))
+            return process
+        def work():
+            try: app.download_asset({'url':'https://example.com/v','transfer_id':'e'*16})
+            except app.AppError: pass
+        with patch.object(app.subprocess,'Popen',spawn),patch.object(app,'download_progress',side_effect=report):
+            thread=threading.Thread(target=work);thread.start()
+            try:
+                self.assertTrue(started.wait(3))
+                child_ids.append(int(processes[0][1].read_text()))
+                app.cancel_transfer('e'*16)
+                thread.join(3)
+                self.assertFalse(thread.is_alive())
+                self.assertIsNotNone(processes[0][0].poll())
+                for pid in child_ids:
+                    state=Path(f'/proc/{pid}/stat')
+                    self.assertTrue(not state.exists() or state.read_text().split()[2]=='Z')
+            finally:
+                for process,_ in processes: app.kill_download(process)
+                thread.join(3)
+        self.assertEqual(app.transfers()[0]['status'],'cancelled')
+
 
 if __name__=='__main__': unittest.main()

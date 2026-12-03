@@ -173,7 +173,7 @@ class WorkflowTests(unittest.TestCase):
     def test_gradio_contract_exact_order_and_pause_preserved(self):
         ref=app.DATA/'ref.wav'; ref.write_bytes(b'ref')
         output=app.DATA/'downloaded.wav'; output.write_bytes(b'RIFF test')
-        config=app.settings() | {'reference_audio':str(ref), 'root':str(app.ROOT), 'text':'Я [pause 300ms] пришла.', 'output':str(app.DATA/'voice.wav')}
+        config=app.settings() | {'gradio_device':'GPU','reference_audio':str(ref), 'root':str(app.ROOT), 'text':'Я [pause 300ms] пришла.', 'output':str(app.DATA/'voice.wav')}
         calls=[]
         class Job:
             def done(self): return True
