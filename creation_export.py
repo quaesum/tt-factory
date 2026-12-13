@@ -7,18 +7,31 @@ import shutil
 import tempfile
 
 
+
+def numbered_caption(value, index, total):
+    body = re.sub(r'^\s*(?:(?:часть|part)\s*\d+\s*/\s*\d+|\d+\s*/\s*\d+)\s*[·.\-—:]*\s*',
+                  '', value, flags=re.IGNORECASE).strip()
+    return f'Часть {index}/{total}' + (' · ' + body if body else '')
+
+
+GENRE_TAGS = (
+    (('мам', 'пап', 'семь[яиюе]', 'семейн', 'брат', 'сестр', 'отец', 'родител', 'свекр', 'тещ', 'бабушк'), ['семейныеистории', 'семейныйконфликт']),
+    (('любов', 'муж', 'жена', 'жен', 'отношен', 'измен', 'свадьб'), ['отношения', 'историиолюбви']),
+)
+BASE_TAGS = ['истории', 'жизненныеистории', 'storytime', 'рассказы', 'история']
+
+
 def caption(value, story):
+    """Caption body plus five hashtags: up to two Cyrillic topic tags from the text, the rest from the genre."""
+    every = {t for _, tags in GENRE_TAGS for t in tags} | set(BASE_TAGS)
+    own = [t.lower() for t in re.findall(r'#([\w]+)', value) if re.fullmatch(r'[а-яё]{3,30}', t.lower()) and t.lower() not in every]
     body = re.sub(r'#[\w]+', '', value).strip()
     body = re.sub(r'[ \t]+', ' ', body)
     theme = story.lower().replace('ё', 'е')
-    tags = ['истории', 'storytime', 'жизненныеистории']
-    if any(x in theme for x in ('мам', 'семь', 'семейн', 'брат', 'отец', 'родител')):
-        tags += ['семейныеистории', 'семейныйконфликт']
-    elif any(x in theme for x in ('любов', 'муж', 'жен', 'отношен')):
-        tags += ['отношения', 'историиолюбви']
-    else:
-        tags += ['рассказы', 'история']
-    return body[:2050].rstrip() + '\n\n' + ' '.join('#' + x for x in tags[:5])
+    genre = next((tags for words, tags in GENRE_TAGS
+                  if any(re.search(r'(?<![а-я])' + w, theme) for w in words)), [])
+    tags = list(dict.fromkeys(own[:2] + genre + BASE_TAGS))[:5]
+    return body[:2050].rstrip() + '\n\n' + ' '.join('#' + x for x in tags)
 
 
 def bundle(root, workflow, media):
@@ -39,7 +52,7 @@ def bundle(root, workflow, media):
         if source.suffix.lower() not in ('.jpg', '.jpeg', '.png'):
             raise ValueError('Обложка должна быть JPEG или PNG')
         covers[p['index']] = source
-    snapshot = [(p['index'], p['caption'], source.name, source.stat().st_size, source.stat().st_mtime_ns)
+    snapshot = [(p['index'], numbered_caption(p['caption'], p['index'], workflow['count']), source.name, source.stat().st_size, source.stat().st_mtime_ns)
                 for p, source in sources]
     snapshot.append(('covers-v1', [(index, source.name, hashlib.sha256(source.read_bytes()).hexdigest())
                                   for index, source in sorted(covers.items())]))
@@ -55,7 +68,7 @@ def bundle(root, workflow, media):
                 cover = covers.get(p['index'])
                 if cover is not None:
                     shutil.copy2(cover, staging / f"part {p['index']}{cover.suffix.lower()}")
-            descriptions = '\n\n' .join(f"part {p['index']}\n{p['caption']}" for p in parts)
+            descriptions = '\n\n' .join(f"part {p['index']}\n{numbered_caption(p['caption'], p['index'], workflow['count'])}" for p in parts)
             (staging / 'descriptions.txt').write_text(descriptions + '\n', encoding='utf-8-sig')
             staging.rename(target)
         except Exception:

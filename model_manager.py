@@ -76,7 +76,7 @@ class ModelManager:
         return False
 
     @contextmanager
-    def lease(self,model_id: str,operation: str):
+    def lease(self,model_id: str,operation: str,*,cancel_event=None):
         if model_id not in self.adapters: raise RuntimeError('Сервис модели отключён или не настроен: '+model_id)
         ticket={'request_id':secrets.token_hex(8),'model_id':model_id,'operation':operation,'enqueued':self.clock()}
         deadline=time.monotonic()+self.config['queue_timeout_seconds']
@@ -85,6 +85,7 @@ class ModelManager:
             with self.condition:
                 self.queue.append(ticket)
                 while True:
+                    if cancel_event is not None and cancel_event.is_set(): raise RuntimeError('Обработка остановлена')
                     if self.closed: raise RuntimeError('Model Manager завершает работу')
                     fifo=not self.config['heavy_queue_enabled'] or (self.queue and self.queue[0] is ticket)
                     capacity=not self.config['heavy_queue_enabled'] or self.active<self.config['max_heavy_tasks']
@@ -111,13 +112,17 @@ class ModelManager:
             if self.closed:
                 adapter.close()
                 raise RuntimeError('Model Manager завершает работу')
+            if cancel_event is not None and cancel_event.is_set(): raise RuntimeError('Обработка остановлена')
             model['state']='busy'; model['device']=getattr(adapter,'selected_device',None)
             model['error']=''
             yield Lease(adapter,model_id,operation,self)
         except Exception as exc:
             oom=isinstance(exc,MemoryError) or any(term in str(exc).lower() for term in ('out of memory','outofmemory','cuda_error_out_of_memory'))
             if admitted:
-                model['state']='failed'; model['error']=sanitized_error(exc)
+                if cancel_event is not None and cancel_event.is_set():
+                    model['state']=getattr(adapter,'model_state','unknown'); model['error']=''
+                else:
+                    model['state']='failed'; model['error']=sanitized_error(exc)
             raise
         finally:
             with self.condition:

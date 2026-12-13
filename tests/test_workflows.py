@@ -27,7 +27,12 @@ class WorkflowTests(unittest.TestCase):
 
     def generated(self):
         parts = [{'title': f'Часть {i}', 'text': ('Сегодня я вернулась домой. ' * 25).strip(), 'caption': 'История #тайна'} for i in range(3)]
-        with patch.object(app, 'request', side_effect=[{'choices': [{'message': {'content': json.dumps({'parts': [p]})}}]} for p in parts]):
+        plan = {'characters': [{'name': 'Я', 'role': 'соседка', 'look': 'тридцать лет'}], 'conflict': 'Тайна', 'secret': 'Ключ',
+                'twist': 'Ключ чужой', 'finale': 'Правда', 'beats': [{'summary': f'Часть {i}', 'ending': 'Дверь'} for i in range(3)]}
+        meta = {'parts': [{'caption': 'Соседка прячет ключ', 'hashtags': ['соседи'], 'cover_title': 'Чужой ключ',
+                           'cover_scene': 'Дверь', 'emotion': 'тревога'}] * 3}
+        replies = [plan] + [{'parts': [p]} for p in parts] + [meta]
+        with patch.object(app, 'request', side_effect=[{'choices': [{'message': {'content': json.dumps(r)}}]} for r in replies]):
             app.generate(self.w)
         return self.w['parts']
 
@@ -121,10 +126,11 @@ class WorkflowTests(unittest.TestCase):
         p.update(audio='a.wav', duration=10, check={'approved':True,'words':[{'word':'Сегодня','start':0,'end':1}]})
         self.w['asset_id'] = 'asset'
         asset = {'id':'asset', 'file':'source.mp4', 'duration':100}
-        with patch.object(app, 'assets', return_value=[asset]), patch.object(app, 'duration', return_value=10), patch.object(app, 'command') as cmd:
+        with patch.object(app, 'narration_audio_filter', return_value='atempo=1,loudnorm=I=-14:TP=-1.5:LRA=7'), patch.object(app, 'assets', return_value=[asset]), patch.object(app, 'duration', return_value=10), patch.object(app, 'command') as cmd:
             app.render(self.w, p)
         args = cmd.call_args[0][0]
         self.assertIn('1:a:0', args)
+        self.assertIn('loudnorm=I=-14:TP=-1.5:LRA=7', args[args.index('-af')+1])
         self.assertNotIn('0:a:0', args)
         self.assertTrue(any('scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,ass=' in str(a) for a in args))
 

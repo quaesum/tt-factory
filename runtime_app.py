@@ -45,7 +45,7 @@ def build_runtime(root: Path,data: Path,settings: dict,request,run=None):
                 return request(settings['llm_url'].rstrip('/')+'/chat/completions',{'model':settings.get('clip_llm_model') or settings['llm_model']}|payload,headers=headers,timeout=600)
             invoke=chat
         else: invoke=callback
-        if key=='tts' and settings.get('tts_adapter')=='openai':
+        if key=='tts' and settings.get('tts_adapter') in ('openai','openrouter'):
             adapters[key]=FunctionAdapter(key,callback)
         else:
             def health(url,timeout=3,service=key):

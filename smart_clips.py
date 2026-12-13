@@ -15,14 +15,13 @@ def finite(value):
 
 
 def clip_options(body):
-    options={'min_seconds':20,'max_seconds':90,'max_candidates':5,'auto_select':False,'bouncing_ball':True,'subtitles':True}
+    options={'max_candidates':5,'auto_select':False,'bouncing_ball':True,'subtitles':True,'ball_style':'rings'}
     options.update({k:body[k] for k in options if k in body})
-    a,b=finite(options['min_seconds']),finite(options['max_seconds'])
-    if not 1<=a<=b<=600: raise ValueError('Длина клипа: от 1 до 600 секунд, минимум не больше максимума')
     if type(options['max_candidates']) is not int or not 1<=options['max_candidates']<=20: raise ValueError('Нужно от 1 до 20 клипов')
     if type(options['auto_select']) is not bool: raise ValueError('auto_select должен быть boolean')
     for key in ('bouncing_ball','subtitles'):
         if type(options[key]) is not bool:raise ValueError('Настройки монтажа должны быть boolean')
+    if options['ball_style'] not in ('rings','infection'):raise ValueError('Неизвестный вид анимации')
     return options
 
 
@@ -90,7 +89,7 @@ def transcript_windows(segments: list[dict],limit: int=6000) -> list[dict]:
         if len(encode(group+[chunk]))>limit:
             if not group: raise ValueError('Сегмент не помещается в окно LLM')
             windows.append({'content':encode(group),'start':min(x['start'] for x in group),'end':max(x['end'] for x in group)})
-            group=group[-1:] if len(group)>1 else []
+            group=group[-3:] if len(group)>3 else group[-1:] if len(group)>1 else []
             if len(encode(group+[chunk]))>limit: group=[]
         group.append(chunk)
     if group: windows.append({'content':encode(group),'start':min(x['start'] for x in group),'end':max(x['end'] for x in group)})
@@ -105,16 +104,37 @@ def validate_candidates(items: list[dict],source_duration: float,options: dict) 
         if not isinstance(item,dict): raise ValueError('Неверное предложение LLM')
         start,end=finite(item.get('start')),finite(item.get('end'))
         if not 0<=start<end<=finite(source_duration): raise ValueError('Границы клипа выходят за пределы исходника')
-        if not options['min_seconds']<=end-start<=options['max_seconds']: raise ValueError('Длина предложенного клипа вне заданного диапазона')
         score=finite(item.get('score',0))
         if not 0<=score<=10: raise ValueError('Оценка момента должна быть от 0 до 10')
-        fields={key:str(item.get(key,''))[:limit] for key,limit in (('title',200),('hook',500),('reason',1000))}
+        fields={key:str(item.get(key,''))[:limit] for key,limit in (('title',200),('hook',500),('reason',1000),('caption',400))}
+        if not fields['caption']:fields.pop('caption')
         if not fields['title'].strip(): raise ValueError('Нет заголовка клипа')
-        out.append(dict(id=secrets.token_hex(8),start=start,end=end,score=score,selected=False,**fields))
+        candidate = dict(id=secrets.token_hex(8),start=start,end=end,score=score,selected=False,**fields)
+        if 'segments' in item:
+            segments = item['segments']
+            if not isinstance(segments, list) or not 1 <= len(segments) <= 20:
+                raise ValueError('Неверный список фрагментов склейки')
+            validated, previous = [], start
+            for segment in segments:
+                if not isinstance(segment, dict) or set(segment) != {'start', 'end'}:
+                    raise ValueError('Неверные границы фрагмента')
+                a, b = finite(segment.get('start')), finite(segment.get('end'))
+                if not start <= a < b <= end or a < previous:
+                    raise ValueError('Фрагменты склейки должны идти по порядку без пересечений')
+                validated.append({'start': a, 'end': b})
+                previous = b
+            if validated[0]['start'] != start or validated[-1]['end'] != end:
+                raise ValueError('Границы склейки не совпадают с её фрагментами')
+            candidate['segments'] = validated
+        out.append(candidate)
     return out
 
 
-def overlap(a,b): return max(0,min(a['end'],b['end'])-max(a['start'],b['start']))/min(a['end']-a['start'],b['end']-b['start'])
+def overlap(a, b):
+    left = a.get('segments') or [a]
+    right = b.get('segments') or [b]
+    intersection = sum(max(0, min(x['end'], y['end']) - max(x['start'], y['start'])) for x in left for y in right)
+    return intersection / min(sum(x['end'] - x['start'] for x in left), sum(x['end'] - x['start'] for x in right))
 
 
 def auto_select_candidates(items,max_candidates):
@@ -126,8 +146,9 @@ def auto_select_candidates(items,max_candidates):
 
 
 def validate_speech_interval(candidate,words):
-    if words and not any(finite(w['end'])>candidate['start'] and finite(w['start'])<candidate['end'] for w in words):
-        raise ValueError('Выбранный интервал не содержит распознанной речи')
+    for segment in candidate.get('segments') or [candidate]:
+        if words and not any(finite(w['end']) > segment['start'] and finite(w['start']) < segment['end'] for w in words):
+            raise ValueError('Выбранный интервал не содержит распознанной речи')
 
 
 def clip_hashtags(title,author=''):
@@ -158,10 +179,11 @@ def clip_description_text(w):
     texts=[]
     for index,clip in enumerate(clips,1):
         title=clip.get('title',w['title'])
-        lines=[f'{index}. {title}',clip_hashtags(title,w.get('source_author',''))]
+        lines=[f'{index}. {clip.get("caption") or title}',clip_hashtags(title,w.get('source_author',''))]
         if w.get('source_author'):lines.append('Автор: '+w['source_author'])
         if w.get('source_url'):lines.append('Источник: '+w['source_url'])
-        lines.append(f'Фрагмент: {clip.get("start",0):g}–{clip.get("end",0):g} с')
+        ranges=clip.get('segments') or [clip]
+        lines.append('Фрагменты: ' + '; '.join(f'{r.get("start",0):g}–{r.get("end",0):g} с' for r in ranges) if clip.get('segments') else f'Фрагмент: {clip.get("start",0):g}–{clip.get("end",0):g} с')
         texts.append('\n'.join(lines))
     return '\n\n'.join(texts)+'\n'
 
@@ -182,7 +204,10 @@ def select_clips(w: dict,items: list[dict]) -> dict:
         cid=item.get('id')
         if cid not in by_id or cid in seen: raise ValueError('Выберите существующие уникальные моменты')
         seen.add(cid); c=by_id[cid] | {'start':finite(item.get('start')),'end':finite(item.get('end'))}
-        validate_candidates([c],w['source_duration'],w['options']);validate_speech_interval(c,(w.get('transcript') or {}).get('words',[])); selected.append(c)
+        if 'segments' in item:
+            c['segments'] = item['segments']
+        c = validate_candidates([c],w['source_duration'],w['options'])[0] | {'id': cid}
+        validate_speech_interval(c,(w.get('transcript') or {}).get('words',[])); selected.append(c)
     old={c['id']:c for c in w.get('selected',[])}
     same={c['id'] for c in selected if c==old.get(c['id'])}
     w['outputs']=[o for o in w.get('outputs',[]) if o['id'] in same]
@@ -205,7 +230,7 @@ def suggest_clips(w,manager,source_duration,*,on_update=None,restart=False):
     if not transcript or w.get('analysis_stale'): raise ValueError('Сначала распознайте исходник')
     options=w['options'];windows=transcript_windows(transcript['segments'])
     if not windows:raise ValueError('Расшифровка не содержит сегментов для анализа')
-    signature=hashlib.sha256(json.dumps([windows,options,source_duration,getattr(manager,'analysis_identity',None),'suggest-v4-catalog-titles'],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+    signature=hashlib.sha256(json.dumps([windows,options,source_duration,getattr(manager,'analysis_identity',None),'suggest-v5-semantic-cuts'],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
     checkpoint=w.get('suggestion_checkpoint') or {}
     if restart or checkpoint.get('signature')!=signature or type(checkpoint.get('completed')) is not int or not 0<=checkpoint['completed']<=len(windows):
         checkpoint={'signature':signature,'completed':0,'candidates':[]}
@@ -228,7 +253,7 @@ def suggest_clips(w,manager,source_duration,*,on_update=None,restart=False):
             window=windows[index]
             progress.update(current=index+1,state='waiting',source_start=window['start'],source_end=window['end'],request_started_at=None)
             save()
-            from clip_suggestions import build_clip_catalog,suggestion_payload
+            from clip_suggestions import build_clip_catalog,suggestion_payload,resolve_catalog_candidate
             catalog=build_clip_catalog(transcript,window,options)
             if catalog['spans']:
                 payload=suggestion_payload(catalog,options['max_candidates'],getattr(manager,'suggestion_format','schema'))
@@ -245,14 +270,11 @@ def suggest_clips(w,manager,source_duration,*,on_update=None,restart=False):
                     if text.startswith('```'):text=text.split('\n',1)[1].rsplit('```',1)[0]
                     items=json.loads(text)['candidates']
                     if not isinstance(items,list):raise ValueError('Поле candidates должно быть массивом')
-                    by_id={s['id']:s for s in catalog['spans']};valid=[];reasons=[]
+                    valid=[];reasons=[]
                     for item in items:
                         try:
                             if not isinstance(item,dict):raise ValueError('Неверный формат предложения')
-                            if 'candidate_id' in item:
-                                span=by_id.get(item['candidate_id'])
-                                if span is None:raise ValueError('Неизвестный интервал клипа')
-                                item=item | {'start':span['start'],'end':span['end']}
+                            item = resolve_catalog_candidate(item, catalog)
                             if str(item.get('title','')).strip().casefold() in ('короткий заголовок','заголовок клипа','title','...'):
                                 raise ValueError('Модель вернула шаблон вместо конкретного названия клипа')
                             candidate=validate_candidates([item],source_duration,options)[0]
@@ -260,7 +282,7 @@ def suggest_clips(w,manager,source_duration,*,on_update=None,restart=False):
                                 raise ValueError('LLM предложила границы вне текущего окна расшифровки')
                             validate_speech_interval(candidate,transcript.get('words',[]))
                             if not candidate['hook']:
-                                candidate['hook']=' '.join(word['word'] for word in transcript.get('words',[]) if word['end']>candidate['start'] and word['start']<candidate['end'])[:140]
+                                candidate['hook']=' '.join(word['word'] for segment in candidate.get('segments') or [candidate] for word in transcript.get('words',[]) if word['end']>segment['start'] and word['start']<segment['end'])[:140]
                             valid.append(candidate)
                         except (ValueError,TypeError,KeyError) as exc:reasons.append(str(exc))
                     progress['rejected']+=len(reasons)
@@ -271,7 +293,7 @@ def suggest_clips(w,manager,source_duration,*,on_update=None,restart=False):
             w['candidates']=visible()
             progress.update(completed=index+1,found=len(w['candidates']),state='between_windows')
             save()
-        if not w['candidates']:raise ValueError('Не найдено законченных моментов в заданном диапазоне длительности')
+        if not w['candidates']:raise ValueError('Не найдено законченных смешных и интересных моментов')
         w['selected']=auto_select_candidates(w['candidates'],options['max_candidates']) if options['auto_select'] else []
         w['status']='selected' if w['selected'] else 'awaiting_selection'
         progress.update(state='completed',current=None,request_started_at=None)
@@ -317,6 +339,7 @@ class ClipController:
                 finally:
                     with SOURCE_LOCK:
                         w['running']=False
+                        w.pop('render_progress', None)
                         try:self.store.save(w)
                         except Exception:self.errors[wid]='Не удалось сохранить итог в SQLite. Повторите этап после восстановления доступа.'
                         finally:job.__exit__(None,None,None)
@@ -352,6 +375,7 @@ class ClipController:
                 if key in body:
                     if type(body[key]) is not bool:raise ValueError('Настройки монтажа должны быть boolean')
                     changes[key]=body[key]
+            if 'ball_style' in body:changes['ball_style']=body['ball_style']
             w['options']=clip_options(w.get('options',{}) | changes)
             return self.store.save(w)
 
@@ -390,19 +414,24 @@ class ClipController:
         if stage in ('render','pipeline'):
             if w.get('pending_analysis') or (w.get('chat_analysis') or {}).get('status')=='waiting':
                 raise ValueError('Сначала завершите поиск и примените выбор')
-            self._render(w)
+            self._render(w,force=stage=='render')
+            w['stage']='export'
+            w.pop('render_progress', None)
             self.store.save(w)
-            if stage=='pipeline' or w.get('export_path'):
-                self.export(w['id']);w.update(self.store.load(w['id']))
+            self.export(w['id']);w.update(self.store.load(w['id']))
 
-    def _render(self,w):
+    def _render(self,w,force=False):
         import clip_render
         a,source=self._source(w)
         if w.get('analysis_stale'): raise ValueError('Исходник изменился: сначала повторите распознавание')
         if not w['selected']: raise ValueError('Сначала выберите моменты для монтажа')
         words=(w.get('transcript') or {}).get('words',[])
         w['stage']='render'
-        for candidate in w['selected']:
+        progress = {'completed': 0, 'total': len(w['selected'])}
+        w['render_progress'] = progress
+        for index, candidate in enumerate(w['selected']):
+            progress.update(completed=index, title=candidate['title'])
+            self.store.save(w)
             ball=w['options'].get('bouncing_ball',True)
             crop={'mode':'split_ball' if ball else 'center','warnings':[]}
             if not ball and 'cv' in self.manager.adapters:
@@ -411,11 +440,11 @@ class ClipController:
                         crop=lease.invoke({'source':str(source),'start':candidate['start'],'end':candidate['end']})
                 except Exception:
                     crop={'mode':'center','warnings':['CV недоступен: центральное кадрирование']}
-            crop.update(bouncing_ball=ball,subtitles=w['options'].get('subtitles',True))
-            sliced=clip_render.slice_words(words,candidate['start'],candidate['end'])
+            crop.update(bouncing_ball=ball,subtitles=w['options'].get('subtitles',True),ball_style=w['options'].get('ball_style','rings'))
+            sliced=clip_render.slice_candidate_words(words,candidate)
             fp=clip_render.clip_fingerprint(a.get('fingerprint') or source_fingerprint(source),candidate,sliced,crop)
             old=next((o for o in w['outputs'] if o['id']==candidate['id']),None)
-            if old and old.get('fingerprint')==fp and self.store.media_path(old['video']).is_file(): continue
+            if not force and old and old.get('fingerprint')==fp and self.store.media_path(old['video']).is_file(): continue
             output=self.store.media_path(w['id']+'_'+candidate['id']+'.mp4')
             for p in (output,output.with_suffix('.ass'),output.with_suffix('.tmp.mp4')):
                 if p.name not in w['artifacts']: w['artifacts'].append(p.name)
@@ -423,8 +452,12 @@ class ClipController:
             def do_render():
                 return clip_render.render_clip(source,candidate,words,output,crop,self.run_command)
             with self.manager.lease('ffmpeg','render') as lease: result=lease.invoke({'call':do_render})
-            result.update(fingerprint=fp,title=candidate['title'],start=candidate['start'],end=candidate['end'],warnings=crop.get('warnings',[]))
-            w['outputs']=[o for o in w['outputs'] if o['id']!=candidate['id']]+[result];self.store.save(w)
+            result.update(fingerprint=fp,render_revision=secrets.token_hex(8),title=candidate['title'],start=candidate['start'],end=candidate['end'],warnings=crop.get('warnings',[]))
+            if candidate.get('segments'):result['segments']=candidate['segments']
+            if candidate.get('caption'):result['caption']=candidate['caption']
+            w['outputs']=[o for o in w['outputs'] if o['id']!=candidate['id']]+[result]
+            progress.update(completed=index+1, title=None)
+            self.store.save(w)
         by_id={o['id']:o for o in w['outputs']}
         w['outputs']=[by_id[c['id']] for c in w['selected']]
         w['status']='rendered'

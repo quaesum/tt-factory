@@ -75,5 +75,60 @@ class VoiceProfilesTests(unittest.TestCase):
         self.assertEqual(config['reference_audio'],str(app.media_path(v['reference_file'])))
         self.assertEqual(config['reference_text'],v['reference_text'])
 
+    def test_expressive_profile_uses_fish_with_direction_without_changing_story_text(self):
+        v=self.create()
+        app.save_voice(v | {'fish_expressive': True})
+        w=app.create({'title':'История','prompt':'Идея','voice_profile_id':v['id']})
+        original='Она выдержала паузу. [pause 250ms] Потом ответила.'
+        part={'index':1,'text':original,'audio':''}
+        w['parts']=[part]
+        with patch.dict(app.os.environ, {'OPENROUTER_API_KEY':'test'}), \
+             patch.object(app,'request',return_value=b'a'*1200) as request, \
+             patch.object(app,'run_process',return_value=app.subprocess.CompletedProcess([],0)), \
+             patch.object(app,'duration',return_value=7):
+            app.speech(w,part)
+        url,payload=request.call_args.args
+        self.assertEqual(url,app.OPENROUTER_SPEECH_URL)
+        self.assertEqual(payload['model'],'fish-audio/s3-pro:free')
+        self.assertIn('emotionally expressive storytelling',payload['input'])
+        self.assertTrue(payload['input'].endswith('Она выдержала паузу. Потом ответила.'))
+        self.assertEqual(payload['input_references'][-1],{'type':'text','text':v['reference_text']})
+        self.assertEqual(part['text'],original)
+
+    def test_rename_keeps_preview_and_existing_workflow_snapshot(self):
+        v=self.create()
+        v.update(status='ready',preview={'audio':'preview.wav','text':'Проба','duration':10},words_per_minute=145)
+        app.save_voice(v)
+        w=app.create({'title':'История','prompt':'Идея','voice_profile_id':v['id']})
+        result=app.edit_voice(v['id'],{'name':'Новое название'})
+        self.assertEqual(app.load_voice(v['id'])['name'],'Новое название')
+        self.assertEqual(result['preview'],v['preview'])
+        self.assertEqual(result['words_per_minute'],145)
+        self.assertEqual(app.load(w['id'])['voice']['profile_name'],'Рассказчица')
+
+    def test_changed_reference_invalidates_audition_without_altering_workflow(self):
+        v=self.create()
+        v.update(status='ready',preview={'audio':'old.wav'},words_per_minute=145,audition={'status':'approved'})
+        app.save_voice(v)
+        w=app.create({'title':'История','prompt':'Идея','voice_profile_id':v['id']})
+        result=app.edit_voice(v['id'],{'reference_text':'Исправленная точная расшифровка.'})
+        self.assertIsNone(result['preview'])
+        self.assertEqual(result['status'],'reference_ready')
+        self.assertEqual(result['words_per_minute'],132)
+        self.assertNotIn('audition',result)
+        self.assertEqual(app.load(w['id'])['voice']['reference_text'],v['reference_text'])
+
+    def test_invalid_or_busy_settings_leave_voice_unchanged(self):
+        v=self.create()
+        for body in ({'name':''},{'reference_text':''},{'name':'x'*101}):
+            with self.assertRaises(app.AppError):app.edit_voice(v['id'],body)
+            self.assertEqual(app.load_voice(v['id']),v)
+        app.VOICE_ACTIVE.add(v['id'])
+        try:
+            with self.assertRaises(app.AppError):app.edit_voice(v['id'],{'name':'Изменение'})
+        finally:
+            app.VOICE_ACTIVE.discard(v['id'])
+        self.assertEqual(app.load_voice(v['id']),v)
+
 
 if __name__=='__main__':unittest.main()

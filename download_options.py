@@ -3,8 +3,8 @@ from pathlib import Path
 import shutil
 
 
-def download_arguments(target: Path,category: str) -> list[str]:
-    args=['yt-dlp','--remote-components','ejs:github','--no-playlist','--max-filesize','2G','--socket-timeout','30',
+def download_arguments(target: Path,category=None) -> list[str]:
+    args=['yt-dlp','--remote-components','ejs:github','--no-playlist','--max-filesize','5G','--socket-timeout','30',
           '--restrict-filenames','--newline','--no-colors','--progress','--progress-template','download:TT_PROGRESS:%(progress)j']
     # Deno is enabled by yt-dlp; explicitly opt in to the installed Node fallback.
     if not shutil.which('deno'):
@@ -12,12 +12,9 @@ def download_arguments(target: Path,category: str) -> list[str]:
         if node:args+=['--js-runtimes','node:'+node]
     ffmpeg=shutil.which('ffmpeg')
     if ffmpeg:args+=['--ffmpeg-location',str(Path(ffmpeg).parent)]
-    if category=='clips':
-        # Prefer H264/AAC for browser playback. If unavailable, retain the video
-        # and encode audio to AAC: the bundled 2018 muxer rejects Opus in MP4.
-        fmt='bv[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]/b[vcodec^=avc1][acodec^=mp4a]/bv*+ba/b'
-        args+=['-f',fmt,'--merge-output-format','mp4','--postprocessor-args','Merger+ffmpeg_o:-c:a aac -b:a 128k']
-    else:args+=['-f','bv[ext=mp4]/bv','--merge-output-format','mp4']
+    # Keep audio in the shared library; story rendering mutes the background.
+    fmt='bv[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]/b[vcodec^=avc1][acodec^=mp4a]/bv*+ba/b'
+    args+=['-f',fmt,'--merge-output-format','mp4','--postprocessor-args','Merger+ffmpeg_o:-c:a aac -b:a 128k']
     return args+['-o',str(target)]
 
 

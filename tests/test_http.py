@@ -95,6 +95,7 @@ class HTTPTests(unittest.TestCase):
         with self.request('/media/range.mp4',headers={'Range':'bytes=2-5'}) as r:
             self.assertEqual(r.status,206)
             self.assertEqual(r.headers['Content-Range'],'bytes 2-5/10')
+            self.assertEqual(r.headers.get('Cache-Control'),'no-store')
             self.assertEqual(r.read(),b'2345')
 
     def test_static_path_traversal_is_rejected(self):

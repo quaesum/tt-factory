@@ -71,6 +71,49 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(t['downloaded'],t['total'])
         self.assertEqual(t['asset_id'],'asset')
 
+    def test_slow_download_can_finish_after_former_deadline(self):
+        deadlines=[]
+        class Timer:
+            def __init__(self,seconds,callback): self.callback=callback
+            def start(self): deadlines.append(self.callback)
+            def cancel(self): pass
+        base=self.process()
+        class SlowProcess(base):
+            def __init__(self,args,**kwargs):
+                super().__init__(args,**kwargs)
+                class Output:
+                    def __iter__(output):
+                        # Simulate reaching every scheduled overall deadline
+                        # before the provider finishes sending its video.
+                        for callback in deadlines: callback()
+                        return iter([])
+                    def close(output): pass
+                self.stdout=Output()
+        with patch.object(app.threading,'Timer',Timer),patch.object(app.subprocess,'Popen',SlowProcess),patch.object(app,'make_asset',return_value={'id':'slow'}):
+            result=app.download_asset({'url':'https://example.com/slow.mp4'})
+        self.assertEqual(result['id'],'slow')
+        self.assertEqual(app.transfers()[0]['status'],'ready')
+
+    def test_file_size_boundary_is_checked_before_streaming(self):
+        from unittest.mock import Mock
+        for size,accepted in ((5 * 1024**3,True),(5 * 1024**3+1,False)):
+            with self.subTest(size=size):
+                handler=object.__new__(app.Handler)
+                handler.path='/api/assets/upload'
+                handler.headers={'X-Studio-Token':app.SESSION,'Content-Length':str(size),'X-Filename':'large.mp4'}
+                handler.same_origin=lambda: None
+                # An interrupted body checks admission and bounded streaming
+                # without allocating or transferring a 5 GB fixture.
+                handler.rfile=io.BytesIO(b'')
+                handler.send_json=Mock()
+                app.Handler.do_POST(handler)
+                response=handler.send_json.call_args.args[0]
+                if accepted:
+                    self.assertEqual(response['error'],'Загрузка прервана')
+                    self.assertTrue(any(t['total']==size for t in app.transfers()))
+                else:
+                    self.assertIn('5 ГБ',response['error'])
+
     def test_download_error_remains_visible_and_removes_partial_file(self):
         with patch.object(app.subprocess,'Popen',self.process(1)):
             with self.assertRaises(app.AppError): app.download_asset({'url':'https://example.com/video.mp4'})

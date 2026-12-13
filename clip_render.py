@@ -18,6 +18,17 @@ def slice_words(words: list[dict],start: float,end: float) -> list[dict]:
     return result
 
 
+
+def slice_candidate_words(words, candidate):
+    timeline, offset = [], 0.0
+    for segment in candidate.get('segments') or [candidate]:
+        for word in slice_words(words, segment['start'], segment['end']):
+            timeline.append(word | {'start': round(word['start'] + offset, 6),
+                                    'end': round(word['end'] + offset, 6)})
+        offset += segment['end'] - segment['start']
+    return timeline
+
+
 def ass_time(seconds):
     ticks=round(seconds*100); return f'{ticks//360000}:{ticks//6000%60:02}:{ticks//100%60:02}.{ticks%100:02}'
 
@@ -63,48 +74,53 @@ def filter_path(path):
     return str(path).replace('\\','\\\\').replace(':','\\:').replace("'","'\\\\''").replace('[','\\[').replace(']','\\]').replace(',','\\,').replace(';','\\;')
 
 
-def split_top_height(video):
-    width,height=int(video['width']),int(video['height'])
-    sar=video.get('sample_aspect_ratio','1:1')
-    try:
-        a,b=map(int,sar.split(':'))
-        aspect=a/b if a>0 and b>0 else 1
-    except (ValueError, ZeroDivisionError, AttributeError):
-        aspect=1
-    return max(2,min(960,round(1080*height/(width*aspect)/2)*2))
+SPLIT_TOP_HEIGHT = 1152  # 60% of the 1920 px output.
 
 
 def render_clip(source: Path,candidate: dict,words: list[dict],output: Path,crop: dict,run):
-    sliced=slice_words(words,candidate['start'],candidate['end'])
+    sliced=slice_candidate_words(words,candidate)
     subtitles=crop.get('subtitles',True);ball=crop.get('bouncing_ball',True)
     if subtitles and not sliced: raise ValueError('Нет временных меток слов в выбранном клипе')
     if not source.is_file(): raise ValueError('Исходник удалён. Скачайте его заново для монтажа')
     output.parent.mkdir(parents=True,exist_ok=True)
     captions=output.with_suffix('.ass'); temporary=output.with_suffix('.tmp.mp4')
-    length=candidate['end']-candidate['start']
-    info=probe_video(source)
-    video=next(x for x in info['streams'] if x['codec_type']=='video')
-    top_height=split_top_height(video) if ball else 1920
+    segments=candidate.get('segments') or [candidate]
+    length=sum(segment['end']-segment['start'] for segment in segments)
+    top_height=SPLIT_TOP_HEIGHT if ball else 1920
     bottom_height=1920-top_height
     if subtitles:clip_subtitles(sliced,captions,margin_v=bottom_height+60 if ball else 380)
-    # Full source frame, including any embedded letterbox. No vertical padding.
-    vf=(f'[0:v]setpts=PTS-STARTPTS,scale=iw*sar:ih,setsar=1,scale=1080:{top_height}:force_original_aspect_ratio=decrease,'
-        f'pad=1080:{top_height}:(ow-iw)/2:0,setsar=1,fps=30[top];'
+    # Fill the panel with one center crop, without an additional zoom on the source.
+    vf=(f'[0:v]setpts=PTS-STARTPTS,scale=iw*sar:ih,setsar=1,'
+        f'scale=1080:{top_height}:force_original_aspect_ratio=increase,'
+        f'crop=1080:{top_height},setsar=1,fps=30[top];'
         '[1:v]setpts=PTS-STARTPTS,setsar=1[bottom];'
         '[top][bottom]vstack=inputs=2:shortest=1')
     if not ball:
         vf='[0:v]setpts=PTS-STARTPTS,'+crop.get('filter','scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920')+',setsar=1,fps=30'
     if subtitles:vf+=",ass='"+filter_path(captions)+"'"
-    vf+='[v]' 
+    vf+='[v]'
+    source_args=['-ss',str(candidate['start']),'-i',str(source)]
+    audio_map='0:a:0'
+    if len(segments)>1:
+        trims=[]
+        for i, segment in enumerate(segments):
+            start,end=segment['start'],segment['end']
+            trims.append(f'[0:v]trim=start={start}:end={end},setpts=PTS-STARTPTS[sv{i}];'
+                         f'[0:a]atrim=start={start}:end={end},asetpts=PTS-STARTPTS[sa{i}];')
+        inputs=''.join(f'[sv{i}][sa{i}]' for i in range(len(segments)))
+        vf=''.join(trims)+inputs+f'concat=n={len(segments)}:v=1:a=1[clipv][clipa];'+vf.replace('[0:v]','[clipv]')
+        source_args=['-i',str(source)]
+        audio_map='[clipa]'
+
     seed=int(hashlib.sha256(str(candidate['id']).encode()).hexdigest()[:16],16)
     try:
         with tempfile.TemporaryDirectory(prefix='smart-clips-ball-') as folder:
             animation=Path(folder)/'ball.mp4'
             if ball:run([sys.executable,str(Path(__file__).with_name('bouncing_ball.py')),
-                 '--output',str(animation),'--duration',str(length),'--height',str(bottom_height),'--seed',str(seed)])
-            run(['ffmpeg','-y','-ss',str(candidate['start']),'-i',str(source)]+(['-i',str(animation)] if ball else [])+['-t',str(length),
-                 '-filter_complex_threads','1','-filter_complex',vf,'-map','[v]','-map','0:a:0',
-                 '-af','asetpts=PTS-STARTPTS','-r','30','-c:v','libx264','-preset','veryfast','-threads','2','-crf','22','-pix_fmt','yuv420p',
+                 '--output',str(animation),'--duration',str(length),'--height',str(bottom_height),'--seed',str(seed),'--style',crop.get('ball_style','rings')])
+            run(['ffmpeg','-y']+source_args+(['-i',str(animation)] if ball else [])+['-t',str(length),
+                 '-filter_complex_threads','1','-filter_complex',vf,'-map','[v]','-map',audio_map]+
+                 (['-af','asetpts=PTS-STARTPTS'] if len(segments)==1 else [])+['-r','30','-c:v','libx264','-preset','veryfast','-threads','2','-crf','22','-pix_fmt','yuv420p',
                  '-c:a','aac','-b:a','192k','-movflags','+faststart',str(temporary)])
         info=probe_video(temporary); streams=info['streams']
         video=next(x for x in streams if x['codec_type']=='video')
@@ -118,7 +134,8 @@ def render_clip(source: Path,candidate: dict,words: list[dict],output: Path,crop
 
 
 def clip_fingerprint(source_fingerprint,candidate,words,crop):
-    return hashlib.sha256(json.dumps([source_fingerprint,candidate['start'],candidate['end'],words,crop,'render-v3-options'],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+    version = 'render-v15-split-top-60' if crop.get('bouncing_ball', True) else 'render-v4-cuts'
+    return hashlib.sha256(json.dumps([source_fingerprint,candidate['start'],candidate['end'],candidate.get('segments'),words,crop,version],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 
 
 def crop_trajectory(detections: list[dict],width: int,height: int,fps: float) -> dict:
