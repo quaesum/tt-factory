@@ -39,6 +39,7 @@ Thumbs.db
 *.avi
 *.txt
 !task_client/requirements.txt
+/services/task-manager/README.md
 ball-preview/
 
 # Common generated artifacts
