@@ -54,6 +54,11 @@ class TaskServiceStub(object):
                 request_serializer=task__client_dot_v1_dot_tasks__pb2.WorkflowRequest.SerializeToString,
                 response_deserializer=task__client_dot_v1_dot_tasks__pb2.CountTasksResponse.FromString,
                 _registered_method=True)
+        self.HealthCheck = channel.unary_unary(
+                '/task.v1.TaskService/HealthCheck',
+                request_serializer=task__client_dot_v1_dot_tasks__pb2.HealthCheckRequest.SerializeToString,
+                response_deserializer=task__client_dot_v1_dot_tasks__pb2.HealthCheckResponse.FromString,
+                _registered_method=True)
 
 
 class TaskServiceServicer(object):
@@ -83,6 +88,12 @@ class TaskServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def HealthCheck(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_TaskServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -105,6 +116,11 @@ def add_TaskServiceServicer_to_server(servicer, server):
                     servicer.CountTasks,
                     request_deserializer=task__client_dot_v1_dot_tasks__pb2.WorkflowRequest.FromString,
                     response_serializer=task__client_dot_v1_dot_tasks__pb2.CountTasksResponse.SerializeToString,
+            ),
+            'HealthCheck': grpc.unary_unary_rpc_method_handler(
+                    servicer.HealthCheck,
+                    request_deserializer=task__client_dot_v1_dot_tasks__pb2.HealthCheckRequest.FromString,
+                    response_serializer=task__client_dot_v1_dot_tasks__pb2.HealthCheckResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -215,6 +231,33 @@ class TaskService(object):
             '/task.v1.TaskService/CountTasks',
             task__client_dot_v1_dot_tasks__pb2.WorkflowRequest.SerializeToString,
             task__client_dot_v1_dot_tasks__pb2.CountTasksResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def HealthCheck(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/task.v1.TaskService/HealthCheck',
+            task__client_dot_v1_dot_tasks__pb2.HealthCheckRequest.SerializeToString,
+            task__client_dot_v1_dot_tasks__pb2.HealthCheckResponse.FromString,
             options,
             channel_credentials,
             insecure,

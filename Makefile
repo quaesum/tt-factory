@@ -12,7 +12,7 @@ PORT ?= 50051
 TT_DB_PORT ?= 5433
 DB_URL := postgres://tt@127.0.0.1:$(TT_DB_PORT)/tt_tasks?sslmode=disable
 
-.PHONY: help db-up db-down db-status db-logs migrate run test test-integration lint check count proto server client test-grpc
+.PHONY: help db-up db-down db-status db-logs migrate run test test-integration lint check count proto server client test-grpc health
 
 help:
 	@echo 'make proto             Generate Go and Python bindings'
@@ -31,6 +31,7 @@ help:
 	@echo 'make lint              Check formatting and run go vet'
 	@echo 'make check             Lint and run both test suites'
 	@echo 'make count             Count workflow tasks in PostgreSQL'
+	@echo 'make health			  Show server status'
 
 db-up:
 	docker compose up -d --wait postgres
@@ -94,3 +95,6 @@ client: .venv/.grpc-ready
 test-grpc: db-up .venv/.grpc-ready
 	cd $(TM) && go build -o ../../tools/bin/task-grpc ./cmd/grpc
 	$(PY) -m unittest -v task_client.test_grpc
+
+health: ARGS := -health
+health: client

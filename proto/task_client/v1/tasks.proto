@@ -11,6 +11,7 @@ service TaskService {
   rpc GetTask(GetTaskRequest) returns (Task);
   rpc ListTasks(WorkflowRequest) returns (ListTasksResponse);
   rpc CountTasks(WorkflowRequest) returns (CountTasksResponse);
+  rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
 }
 
 message CreateTaskRequest {
@@ -41,4 +42,11 @@ message ListTasksResponse {
 
 message CountTasksResponse {
   int64 count = 1;
+}
+
+message HealthCheckRequest {}
+
+message HealthCheckResponse {
+  string status = 1;
+  string version = 2;
 }

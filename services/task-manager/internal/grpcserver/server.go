@@ -100,3 +100,7 @@ func (s *Server) CountTasks(ctx context.Context, req *pb.WorkflowRequest) (*pb.C
 	}
 	return &pb.CountTasksResponse{Count: int64(count)}, nil
 }
+
+func (s *Server) HealthCheck(ctx context.Context, req *pb.HealthCheckRequest) (*pb.HealthCheckResponse, error) {
+	return &pb.HealthCheckResponse{Status: "SERVING", Version: "0.3.0"}, nil
+}

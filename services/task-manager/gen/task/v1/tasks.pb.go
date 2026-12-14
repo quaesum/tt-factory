@@ -327,6 +327,94 @@ func (x *CountTasksResponse) GetCount() int64 {
 	return 0
 }
 
+type HealthCheckRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HealthCheckRequest) Reset() {
+	*x = HealthCheckRequest{}
+	mi := &file_task_client_v1_tasks_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HealthCheckRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HealthCheckRequest) ProtoMessage() {}
+
+func (x *HealthCheckRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_task_client_v1_tasks_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HealthCheckRequest.ProtoReflect.Descriptor instead.
+func (*HealthCheckRequest) Descriptor() ([]byte, []int) {
+	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{6}
+}
+
+type HealthCheckResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Status        string                 `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
+	Version       string                 `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HealthCheckResponse) Reset() {
+	*x = HealthCheckResponse{}
+	mi := &file_task_client_v1_tasks_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HealthCheckResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HealthCheckResponse) ProtoMessage() {}
+
+func (x *HealthCheckResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_task_client_v1_tasks_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HealthCheckResponse.ProtoReflect.Descriptor instead.
+func (*HealthCheckResponse) Descriptor() ([]byte, []int) {
+	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *HealthCheckResponse) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *HealthCheckResponse) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
 var File_task_client_v1_tasks_proto protoreflect.FileDescriptor
 
 const file_task_client_v1_tasks_proto_rawDesc = "" +
@@ -352,14 +440,19 @@ const file_task_client_v1_tasks_proto_rawDesc = "" +
 	"\x11ListTasksResponse\x12#\n" +
 	"\x05tasks\x18\x01 \x03(\v2\r.task.v1.TaskR\x05tasks\"*\n" +
 	"\x12CountTasksResponse\x12\x14\n" +
-	"\x05count\x18\x01 \x01(\x03R\x05count2\x81\x02\n" +
+	"\x05count\x18\x01 \x01(\x03R\x05count\"\x14\n" +
+	"\x12HealthCheckRequest\"G\n" +
+	"\x13HealthCheckResponse\x12\x16\n" +
+	"\x06status\x18\x01 \x01(\tR\x06status\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\tR\aversion2\xcb\x02\n" +
 	"\vTaskService\x127\n" +
 	"\n" +
 	"CreateTask\x12\x1a.task.v1.CreateTaskRequest\x1a\r.task.v1.Task\x121\n" +
 	"\aGetTask\x12\x17.task.v1.GetTaskRequest\x1a\r.task.v1.Task\x12A\n" +
 	"\tListTasks\x12\x18.task.v1.WorkflowRequest\x1a\x1a.task.v1.ListTasksResponse\x12C\n" +
 	"\n" +
-	"CountTasks\x12\x18.task.v1.WorkflowRequest\x1a\x1b.task.v1.CountTasksResponseBHZFgithub.com/quaesum/tt-factory/services/task-manager/gen/task/v1;taskv1b\x06proto3"
+	"CountTasks\x12\x18.task.v1.WorkflowRequest\x1a\x1b.task.v1.CountTasksResponse\x12H\n" +
+	"\vHealthCheck\x12\x1b.task.v1.HealthCheckRequest\x1a\x1c.task.v1.HealthCheckResponseBHZFgithub.com/quaesum/tt-factory/services/task-manager/gen/task/v1;taskv1b\x06proto3"
 
 var (
 	file_task_client_v1_tasks_proto_rawDescOnce sync.Once
@@ -373,7 +466,7 @@ func file_task_client_v1_tasks_proto_rawDescGZIP() []byte {
 	return file_task_client_v1_tasks_proto_rawDescData
 }
 
-var file_task_client_v1_tasks_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
+var file_task_client_v1_tasks_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_task_client_v1_tasks_proto_goTypes = []any{
 	(*CreateTaskRequest)(nil),     // 0: task.v1.CreateTaskRequest
 	(*GetTaskRequest)(nil),        // 1: task.v1.GetTaskRequest
@@ -381,21 +474,25 @@ var file_task_client_v1_tasks_proto_goTypes = []any{
 	(*Task)(nil),                  // 3: task.v1.Task
 	(*ListTasksResponse)(nil),     // 4: task.v1.ListTasksResponse
 	(*CountTasksResponse)(nil),    // 5: task.v1.CountTasksResponse
-	(*timestamppb.Timestamp)(nil), // 6: google.protobuf.Timestamp
+	(*HealthCheckRequest)(nil),    // 6: task.v1.HealthCheckRequest
+	(*HealthCheckResponse)(nil),   // 7: task.v1.HealthCheckResponse
+	(*timestamppb.Timestamp)(nil), // 8: google.protobuf.Timestamp
 }
 var file_task_client_v1_tasks_proto_depIdxs = []int32{
-	6, // 0: task.v1.Task.created_at:type_name -> google.protobuf.Timestamp
+	8, // 0: task.v1.Task.created_at:type_name -> google.protobuf.Timestamp
 	3, // 1: task.v1.ListTasksResponse.tasks:type_name -> task.v1.Task
 	0, // 2: task.v1.TaskService.CreateTask:input_type -> task.v1.CreateTaskRequest
 	1, // 3: task.v1.TaskService.GetTask:input_type -> task.v1.GetTaskRequest
 	2, // 4: task.v1.TaskService.ListTasks:input_type -> task.v1.WorkflowRequest
 	2, // 5: task.v1.TaskService.CountTasks:input_type -> task.v1.WorkflowRequest
-	3, // 6: task.v1.TaskService.CreateTask:output_type -> task.v1.Task
-	3, // 7: task.v1.TaskService.GetTask:output_type -> task.v1.Task
-	4, // 8: task.v1.TaskService.ListTasks:output_type -> task.v1.ListTasksResponse
-	5, // 9: task.v1.TaskService.CountTasks:output_type -> task.v1.CountTasksResponse
-	6, // [6:10] is the sub-list for method output_type
-	2, // [2:6] is the sub-list for method input_type
+	6, // 6: task.v1.TaskService.HealthCheck:input_type -> task.v1.HealthCheckRequest
+	3, // 7: task.v1.TaskService.CreateTask:output_type -> task.v1.Task
+	3, // 8: task.v1.TaskService.GetTask:output_type -> task.v1.Task
+	4, // 9: task.v1.TaskService.ListTasks:output_type -> task.v1.ListTasksResponse
+	5, // 10: task.v1.TaskService.CountTasks:output_type -> task.v1.CountTasksResponse
+	7, // 11: task.v1.TaskService.HealthCheck:output_type -> task.v1.HealthCheckResponse
+	7, // [7:12] is the sub-list for method output_type
+	2, // [2:7] is the sub-list for method input_type
 	2, // [2:2] is the sub-list for extension type_name
 	2, // [2:2] is the sub-list for extension extendee
 	0, // [0:2] is the sub-list for field type_name
@@ -412,7 +509,7 @@ func file_task_client_v1_tasks_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_task_client_v1_tasks_proto_rawDesc), len(file_task_client_v1_tasks_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   6,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

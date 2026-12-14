@@ -25,7 +25,7 @@ _sym_db = _symbol_database.Default()
 from google.protobuf import timestamp_pb2 as google_dot_protobuf_dot_timestamp__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1atask_client/v1/tasks.proto\x12\x07task.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"A\n\x11\x43reateTaskRequest\x12\x13\n\x0bworkflow_id\x18\x01 \x01(\t\x12\x17\n\x0fidempotency_key\x18\x02 \x01(\t\"\x1c\n\x0eGetTaskRequest\x12\n\n\x02id\x18\x01 \x01(\t\"&\n\x0fWorkflowRequest\x12\x13\n\x0bworkflow_id\x18\x01 \x01(\t\"u\n\x04Task\x12\n\n\x02id\x18\x01 \x01(\t\x12\x13\n\x0bworkflow_id\x18\x02 \x01(\t\x12\x0c\n\x04type\x18\x03 \x01(\t\x12\x0e\n\x06status\x18\x04 \x01(\t\x12.\n\ncreated_at\x18\x05 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\"1\n\x11ListTasksResponse\x12\x1c\n\x05tasks\x18\x01 \x03(\x0b\x32\r.task.v1.Task\"#\n\x12\x43ountTasksResponse\x12\r\n\x05\x63ount\x18\x01 \x01(\x03\x32\x81\x02\n\x0bTaskService\x12\x37\n\nCreateTask\x12\x1a.task.v1.CreateTaskRequest\x1a\r.task.v1.Task\x12\x31\n\x07GetTask\x12\x17.task.v1.GetTaskRequest\x1a\r.task.v1.Task\x12\x41\n\tListTasks\x12\x18.task.v1.WorkflowRequest\x1a\x1a.task.v1.ListTasksResponse\x12\x43\n\nCountTasks\x12\x18.task.v1.WorkflowRequest\x1a\x1b.task.v1.CountTasksResponseBHZFgithub.com/quaesum/tt-factory/services/task-manager/gen/task/v1;taskv1b\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1atask_client/v1/tasks.proto\x12\x07task.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"A\n\x11\x43reateTaskRequest\x12\x13\n\x0bworkflow_id\x18\x01 \x01(\t\x12\x17\n\x0fidempotency_key\x18\x02 \x01(\t\"\x1c\n\x0eGetTaskRequest\x12\n\n\x02id\x18\x01 \x01(\t\"&\n\x0fWorkflowRequest\x12\x13\n\x0bworkflow_id\x18\x01 \x01(\t\"u\n\x04Task\x12\n\n\x02id\x18\x01 \x01(\t\x12\x13\n\x0bworkflow_id\x18\x02 \x01(\t\x12\x0c\n\x04type\x18\x03 \x01(\t\x12\x0e\n\x06status\x18\x04 \x01(\t\x12.\n\ncreated_at\x18\x05 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\"1\n\x11ListTasksResponse\x12\x1c\n\x05tasks\x18\x01 \x03(\x0b\x32\r.task.v1.Task\"#\n\x12\x43ountTasksResponse\x12\r\n\x05\x63ount\x18\x01 \x01(\x03\"\x14\n\x12HealthCheckRequest\"6\n\x13HealthCheckResponse\x12\x0e\n\x06status\x18\x01 \x01(\t\x12\x0f\n\x07version\x18\x02 \x01(\t2\xcb\x02\n\x0bTaskService\x12\x37\n\nCreateTask\x12\x1a.task.v1.CreateTaskRequest\x1a\r.task.v1.Task\x12\x31\n\x07GetTask\x12\x17.task.v1.GetTaskRequest\x1a\r.task.v1.Task\x12\x41\n\tListTasks\x12\x18.task.v1.WorkflowRequest\x1a\x1a.task.v1.ListTasksResponse\x12\x43\n\nCountTasks\x12\x18.task.v1.WorkflowRequest\x1a\x1b.task.v1.CountTasksResponse\x12H\n\x0bHealthCheck\x12\x1b.task.v1.HealthCheckRequest\x1a\x1c.task.v1.HealthCheckResponseBHZFgithub.com/quaesum/tt-factory/services/task-manager/gen/task/v1;taskv1b\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -45,6 +45,10 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_LISTTASKSRESPONSE']._serialized_end=377
   _globals['_COUNTTASKSRESPONSE']._serialized_start=379
   _globals['_COUNTTASKSRESPONSE']._serialized_end=414
-  _globals['_TASKSERVICE']._serialized_start=417
-  _globals['_TASKSERVICE']._serialized_end=674
+  _globals['_HEALTHCHECKREQUEST']._serialized_start=416
+  _globals['_HEALTHCHECKREQUEST']._serialized_end=436
+  _globals['_HEALTHCHECKRESPONSE']._serialized_start=438
+  _globals['_HEALTHCHECKRESPONSE']._serialized_end=492
+  _globals['_TASKSERVICE']._serialized_start=495
+  _globals['_TASKSERVICE']._serialized_end=826
 # @@protoc_insertion_point(module_scope)

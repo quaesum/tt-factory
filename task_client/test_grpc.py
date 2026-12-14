@@ -58,7 +58,21 @@ class TaskAPI(unittest.TestCase):
             (self.stub.GetTask, pb.GetTaskRequest(id="0" * 32), grpc.StatusCode.NOT_FOUND),
             (self.stub.CreateTask, pb.CreateTaskRequest(workflow_id="demo"), grpc.StatusCode.INVALID_ARGUMENT),
             (self.stub.ListTasks, pb.WorkflowRequest(), grpc.StatusCode.INVALID_ARGUMENT),
+            (self.stub.CountTasks, pb.WorkflowRequest(), grpc.StatusCode.INVALID_ARGUMENT),
         ]:
             with self.subTest(request=request), self.assertRaises(grpc.RpcError) as err:
                 method(request, timeout=3)
             self.assertEqual(err.exception.code(), code)
+
+    def test_health_check(self):
+        request = pb.HealthCheckRequest()
+        response = self.stub.HealthCheck(request, timeout=3)
+        self.assertEqual(response.status, "SERVING")
+        self.assertEqual(response.version, "0.3.0")
+
+    def test_empty_workflow(self):
+        workflow = pb.WorkflowRequest(
+            workflow_id=f"empty-{uuid.uuid4().hex}"
+        )
+        self.assertEqual(0, self.stub.CountTasks(workflow, timeout=3).count)
+        self.assertEqual([], list(self.stub.ListTasks(workflow, timeout=3).tasks))

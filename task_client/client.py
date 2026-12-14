@@ -19,13 +19,17 @@ def main():
     action.add_argument("-get", metavar="ID")
     action.add_argument("-count", action="store_true")
     action.add_argument("-list", action="store_true")
+    action.add_argument("-health", action="store_true")
     args = parser.parse_args()
-    if args.get is None and not args.workflow:
-        parser.error("-workflow is required except for -get")
+    if not args.health and args.get is None and not args.workflow:
+        parser.error("-workflow is required")
 
     with grpc.insecure_channel(f"127.0.0.1:{args.port}") as channel:
         stub = TaskServiceStub(channel)
-        if args.get is not None:
+        if args.health:
+            method = stub.HealthCheck
+            request = pb.HealthCheckRequest()
+        elif args.get is not None:
             method, request = stub.GetTask, pb.GetTaskRequest(id=args.get)
         elif args.key is not None:
             method = stub.CreateTask
