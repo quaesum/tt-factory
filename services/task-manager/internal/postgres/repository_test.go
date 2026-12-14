@@ -75,3 +75,58 @@ func TestConcurrentCreate(t *testing.T) {
 		t.Fatalf("list: %+v, %v", jobs, err)
 	}
 }
+
+func TestCountByWorkflow(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Fatal("TEST_DATABASE_URL is required")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	s := task.NewService(NewRepository(pool))
+	prefix := "test-" + rand.Text()
+	tests := []struct {
+		workflowID string
+		expected   int
+	}{
+		{prefix + "-A", 3},
+		{prefix + "-B", 2},
+		{prefix + "-C", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.workflowID, func(t *testing.T) {
+			defer func() {
+				cleanupCtx, cancel := context.WithTimeout(
+					context.Background(),
+					5*time.Second,
+				)
+				defer cancel()
+
+				if _, err := pool.Exec(
+					cleanupCtx,
+					"DELETE FROM tasks WHERE workflow_id = $1",
+					tt.workflowID,
+				); err != nil {
+					t.Error(err)
+				}
+			}()
+			for i := 0; i < tt.expected; i++ {
+				if _, err := s.Create(ctx, tt.workflowID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			count, err := s.CountByWorkflow(ctx, tt.workflowID)
+			if err != nil {
+				t.Fatalf("CountByWorkflow(%q) error: %v", tt.workflowID, err)
+			}
+			if count != tt.expected {
+				t.Fatalf("CountByWorkflow(%q) = %d; want %d", tt.workflowID, count, tt.expected)
+			}
+		})
+	}
+}

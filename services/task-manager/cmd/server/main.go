@@ -47,6 +47,22 @@ func run(cfg config.Config, log *slog.Logger) error {
 		log.Info("workflow tasks", "backend", backend, "workflow_id", cfg.WorkflowID, "count", len(jobs))
 		return nil
 	}
+	if cfg.TaskID != "" {
+		job, err := service.Get(ctx, cfg.TaskID)
+		if err != nil {
+			return err
+		}
+		log.Info("task", "task_id", job.ID, "status", job.Status, "created_at", job.CreatedAt)
+		return nil
+	}
+	if cfg.Count {
+		count, err := service.CountByWorkflow(ctx, cfg.WorkflowID)
+		if err != nil {
+			return err
+		}
+		log.Info("workflow tasks", "backend", backend, "workflow_id", cfg.WorkflowID, "count", count)
+		return nil
+	}
 	job, err := service.CreateWithKey(ctx, cfg.WorkflowID, cfg.Key)
 	if err != nil {
 		return err
