@@ -40,3 +40,38 @@ func TestErrors(t *testing.T) {
 		t.Fatalf("cancelled write: %v", err)
 	}
 }
+
+func TestCountByWorkflow(t *testing.T) {
+	s := NewService(NewMemoryRepository())
+	ctx := t.Context()
+
+	tests := []struct {
+		workflowID string
+		expected   int
+	}{
+		{"project-1", 2},
+		{"project-2", 1},
+		{"project-3", 0},
+	}
+
+	if _, err := s.Create(ctx, "project-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(ctx, "project-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(ctx, "project-2"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range tests {
+		t.Run(tt.workflowID, func(t *testing.T) {
+			count, err := s.CountByWorkflow(ctx, tt.workflowID)
+			if err != nil {
+				t.Fatalf("CountByWorkflow(%q) error: %v", tt.workflowID, err)
+			}
+			if count != tt.expected {
+				t.Fatalf("CountByWorkflow(%q) = %d; want %d", tt.workflowID, count, tt.expected)
+			}
+		})
+	}
+}
