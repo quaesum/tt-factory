@@ -4,26 +4,58 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/quaesum/tt-factory/services/task-manager/internal/config"
+	"github.com/quaesum/tt-factory/services/task-manager/internal/postgres"
 	"github.com/quaesum/tt-factory/services/task-manager/internal/task"
 )
 
 func main() {
 	cfg := config.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	ctx := context.Background()
-	service := task.NewService(task.NewMemoryRepository())
-	job, err := service.Create(ctx, cfg.WorkflowID)
-	if err != nil {
-		log.Error("create task", "error", err)
+	if err := run(cfg, log); err != nil {
+		log.Error("task manager", "error", err)
 		os.Exit(1)
+	}
+}
+
+func run(cfg config.Config, log *slog.Logger) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var repo task.Repository = task.NewMemoryRepository()
+	backend := "memory"
+	if cfg.DatabaseURL != "" {
+		pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+		repo = postgres.NewRepository(pool)
+		backend = "postgres"
+	}
+	service := task.NewService(repo)
+	if cfg.List {
+		jobs, err := service.ListByWorkflow(ctx, cfg.WorkflowID)
+		if err != nil {
+			return err
+		}
+		for _, job := range jobs {
+			log.Info("task", "task_id", job.ID, "status", job.Status, "created_at", job.CreatedAt)
+		}
+		log.Info("workflow tasks", "backend", backend, "workflow_id", cfg.WorkflowID, "count", len(jobs))
+		return nil
+	}
+	job, err := service.CreateWithKey(ctx, cfg.WorkflowID, cfg.Key)
+	if err != nil {
+		return err
 	}
 	saved, err := service.Get(ctx, job.ID)
 	if err != nil {
-		log.Error("read task", "error", err)
-		os.Exit(1)
+		return err
 	}
-	log.Info("task stored in memory", "task_id", saved.ID, "workflow_id", saved.WorkflowID,
+	log.Info("task stored", "backend", backend, "task_id", saved.ID, "workflow_id", saved.WorkflowID,
 		"type", saved.Type, "status", saved.Status)
+	return nil
 }

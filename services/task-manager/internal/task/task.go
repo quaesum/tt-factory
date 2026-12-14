@@ -17,12 +17,14 @@ const (
 var (
 	ErrInvalidWorkflow = errors.New("workflow ID is required")
 	ErrNotFound        = errors.New("task not found")
+	ErrKeyConflict     = errors.New("idempotency key already used for a different request")
 )
 
 type Task struct {
-	ID         string
-	WorkflowID string
-	Type       Type
-	Status     Status
-	CreatedAt  time.Time
+	IdempotencyKey string
+	ID             string
+	WorkflowID     string
+	Type           Type
+	Status         Status
+	CreatedAt      time.Time
 }

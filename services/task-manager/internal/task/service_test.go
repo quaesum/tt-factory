@@ -41,6 +41,21 @@ func TestErrors(t *testing.T) {
 	}
 }
 
+func TestReplay(t *testing.T) {
+	s := NewService(NewMemoryRepository())
+	ctx := t.Context()
+	first, err := s.CreateWithKey(ctx, "a", "run-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.CreateWithKey(ctx, "a", "run-1"); err != nil || got != first {
+		t.Fatalf("replay: %+v, %v", got, err)
+	}
+	if _, err := s.CreateWithKey(ctx, "b", "run-1"); !errors.Is(err, ErrKeyConflict) {
+		t.Fatalf("conflict: %v", err)
+	}
+}
+
 func TestCountByWorkflow(t *testing.T) {
 	s := NewService(NewMemoryRepository())
 	ctx := t.Context()

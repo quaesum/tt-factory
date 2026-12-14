@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"sort"
 	"sync"
 )
 
@@ -14,14 +15,40 @@ func NewMemoryRepository() *MemoryRepository {
 	return &MemoryRepository{jobs: make(map[string]Task)}
 }
 
-func (m *MemoryRepository) Insert(ctx context.Context, job Task) error {
+func (m *MemoryRepository) Insert(ctx context.Context, job Task) (Task, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return err
+		return Task{}, err
+	}
+	for _, existing := range m.jobs {
+		if existing.IdempotencyKey == job.IdempotencyKey {
+			return existing, nil
+		}
 	}
 	m.jobs[job.ID] = job
-	return nil
+	return job, nil
+}
+
+func (m *MemoryRepository) ListByWorkflow(ctx context.Context, workflowID string) ([]Task, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var jobs []Task
+	for _, job := range m.jobs {
+		if job.WorkflowID == workflowID {
+			jobs = append(jobs, job)
+		}
+	}
+	sort.Slice(jobs, func(i, j int) bool {
+		if jobs[i].CreatedAt.Equal(jobs[j].CreatedAt) {
+			return jobs[i].ID > jobs[j].ID
+		}
+		return jobs[i].CreatedAt.After(jobs[j].CreatedAt)
+	})
+	return jobs, nil
 }
 
 func (m *MemoryRepository) Get(ctx context.Context, id string) (Task, error) {
