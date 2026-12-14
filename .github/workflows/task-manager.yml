@@ -5,11 +5,13 @@ on:
     branches: ['**']
     tags: ['task-manager-v*']
     paths:
+      - 'Makefile'
       - 'compose.yaml'
       - 'services/task-manager/**'
       - '.github/workflows/task-manager.yml'
   pull_request:
     paths:
+      - 'Makefile'
       - 'compose.yaml'
       - 'services/task-manager/**'
       - '.github/workflows/task-manager.yml'
@@ -22,7 +24,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       POSTGRES_PASSWORD: local_ci_only
-      TEST_DATABASE_URL: postgres://tt:local_ci_only@127.0.0.1:5433/tt_tasks?sslmode=disable
     timeout-minutes: 10
     defaults:
       run:
@@ -35,18 +36,9 @@ jobs:
         with:
           go-version-file: services/task-manager/go.mod
           cache: false
-      - name: Check formatting
-        run: |
-          files=$(gofmt -l .)
-          if [ -n "$files" ]; then echo "$files"; exit 1; fi
-      - run: go vet ./...
-      - run: go test -race ./...
-      - name: Start PostgreSQL and apply schema
+      - name: Lint, unit and PostgreSQL integration tests
         working-directory: .
-        run: |
-          docker compose up -d --wait postgres
-          docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U tt -d tt_tasks < services/task-manager/migrations/001_tasks.sql
-      - run: go test -race -count=1 -tags=integration ./internal/postgres
+        run: make check
       - name: Build and smoke test
         run: |
           go build -trimpath -o task-manager-linux-amd64 ./cmd/server
