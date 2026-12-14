@@ -3,16 +3,19 @@
 TM := services/task-manager
 ARGS ?= -workflow demo -list
 COUNT ?= 1
+WORKFLOW ?= demo
 
 -include .env
 TT_DB_PORT ?= 5433
 DB_URL := postgres://tt@127.0.0.1:$(TT_DB_PORT)/tt_tasks?sslmode=disable
 
-.PHONY: help db-up db-down migrate run test test-integration lint check
+.PHONY: help db-up db-down db-status db-logs migrate run test test-integration lint check count
 
 help:
 	@echo 'make db-up             Start PostgreSQL and apply schema'
 	@echo 'make db-down           Stop PostgreSQL, keep data'
+	@echo 'make db-status		  Show PostgreSQL status'
+	@echo 'make db-logs		   	  Show PostgreSQL logs'
 	@echo 'make migrate           Apply schema to running PostgreSQL'
 	@echo 'make run               List demo tasks in PostgreSQL'
 	@echo 'make run ARGS="-workflow demo -count"'
@@ -20,6 +23,7 @@ help:
 	@echo 'make test-integration  Start DB, migrate and test PostgreSQL'
 	@echo 'make lint              Check formatting and run go vet'
 	@echo 'make check             Lint and run both test suites'
+	@echo 'make count             Count workflow tasks in PostgreSQL'
 
 db-up:
 	docker compose up -d --wait postgres
@@ -30,6 +34,12 @@ db-down:
 
 migrate:
 	docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U tt -d tt_tasks < $(TM)/migrations/001_tasks.sql
+
+db-status:
+	docker compose ps postgres
+
+db-logs:
+	docker compose logs -f --tail 50 postgres
 
 # pgx reads PGPASSWORD directly. Keep credentials out of printed commands.
 run test-integration: export PGPASSWORD := $(POSTGRES_PASSWORD)
@@ -50,3 +60,6 @@ lint:
 	cd $(TM) && go vet -tags=integration ./...
 
 check: lint test test-integration
+
+count:
+	$(MAKE) run ARGS="-workflow $(WORKFLOW) -count"
