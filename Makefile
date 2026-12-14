@@ -4,18 +4,25 @@ TM := services/task-manager
 ARGS ?= -workflow demo -list
 COUNT ?= 1
 WORKFLOW ?= demo
+PY := .venv/bin/python
+MODULE := github.com/quaesum/tt-factory/services/task-manager
+PORT ?= 50051
 
 -include .env
 TT_DB_PORT ?= 5433
 DB_URL := postgres://tt@127.0.0.1:$(TT_DB_PORT)/tt_tasks?sslmode=disable
 
-.PHONY: help db-up db-down db-status db-logs migrate run test test-integration lint check count
+.PHONY: help db-up db-down db-status db-logs migrate run test test-integration lint check count proto server client test-grpc
 
 help:
+	@echo 'make proto             Generate Go and Python bindings'
+	@echo 'make server            Start local gRPC server (requires db-up)'
+	@echo 'make client            Call gRPC; e.g. ARGS="-workflow demo -list"'
+	@echo 'make test-grpc         Test the Python client against Go and PostgreSQL'
 	@echo 'make db-up             Start PostgreSQL and apply schema'
 	@echo 'make db-down           Stop PostgreSQL, keep data'
-	@echo 'make db-status		  Show PostgreSQL status'
-	@echo 'make db-logs		   	  Show PostgreSQL logs'
+	@echo 'make db-status         Show PostgreSQL status'
+	@echo 'make db-logs           Show PostgreSQL logs'
 	@echo 'make migrate           Apply schema to running PostgreSQL'
 	@echo 'make run               List demo tasks in PostgreSQL'
 	@echo 'make run ARGS="-workflow demo -count"'
@@ -42,8 +49,8 @@ db-logs:
 	docker compose logs -f --tail 50 postgres
 
 # pgx reads PGPASSWORD directly. Keep credentials out of printed commands.
-run test-integration: export PGPASSWORD := $(POSTGRES_PASSWORD)
-run: export DATABASE_URL := $(DB_URL)
+run test-integration server test-grpc: export PGPASSWORD := $(POSTGRES_PASSWORD)
+run server test-grpc: export DATABASE_URL := $(DB_URL)
 run:
 	@test -n "$$PGPASSWORD" || { echo 'Set POSTGRES_PASSWORD in .env' >&2; exit 1; }
 	cd $(TM) && go run ./cmd/server $(ARGS)
@@ -59,7 +66,31 @@ lint:
 	@cd $(TM) && files=$$(gofmt -l .) && { test -z "$$files" || { echo "$$files"; exit 1; }; }
 	cd $(TM) && go vet -tags=integration ./...
 
-check: lint test test-integration
+check: lint test test-integration test-grpc
 
-count:
-	$(MAKE) run ARGS="-workflow $(WORKFLOW) -count"
+count: export TT_WORKFLOW_ID := $(WORKFLOW)
+count: ARGS := -count
+count: run
+
+.venv/.grpc-ready: task_client/requirements.txt
+	python3 -m venv .venv
+	$(PY) -m pip install -q -r $<
+	touch $@
+
+proto: .venv/.grpc-ready
+	GOBIN=$(CURDIR)/tools/bin go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
+	GOBIN=$(CURDIR)/tools/bin go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.1
+	PATH="$(CURDIR)/tools/bin:$$PATH" $(PY) -m grpc_tools.protoc -Iproto \
+		--go_out=$(TM) --go_opt=module=$(MODULE) \
+		--go-grpc_out=$(TM) --go-grpc_opt=module=$(MODULE) \
+		--python_out=. --grpc_python_out=. proto/task_client/v1/tasks.proto
+
+server:
+	cd $(TM) && go run ./cmd/grpc -port $(PORT)
+
+client: .venv/.grpc-ready
+	$(PY) -m task_client.client -port $(PORT) $(ARGS)
+
+test-grpc: db-up .venv/.grpc-ready
+	cd $(TM) && go build -o ../../tools/bin/task-grpc ./cmd/grpc
+	$(PY) -m unittest -v task_client.test_grpc

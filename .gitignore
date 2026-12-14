@@ -38,6 +38,7 @@ Thumbs.db
 *.mov
 *.avi
 *.txt
+!task_client/requirements.txt
 ball-preview/
 
 # Common generated artifacts

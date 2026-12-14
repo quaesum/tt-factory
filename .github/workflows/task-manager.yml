@@ -5,12 +5,16 @@ on:
     branches: ['**']
     tags: ['task-manager-v*']
     paths:
+      - 'proto/**'
+      - 'task_client/**'
       - 'Makefile'
       - 'compose.yaml'
       - 'services/task-manager/**'
       - '.github/workflows/task-manager.yml'
   pull_request:
     paths:
+      - 'proto/**'
+      - 'task_client/**'
       - 'Makefile'
       - 'compose.yaml'
       - 'services/task-manager/**'
@@ -36,19 +40,29 @@ jobs:
         with:
           go-version-file: services/task-manager/go.mod
           cache: false
-      - name: Lint, unit and PostgreSQL integration tests
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Verify generated code
+        working-directory: .
+        run: |
+          make proto
+          git diff --exit-code -- services/task-manager/gen task_client/v1
+      - name: Lint, unit, PostgreSQL and Python gRPC tests
         working-directory: .
         run: make check
       - name: Build and smoke test
         run: |
           go build -trimpath -o task-manager-linux-amd64 ./cmd/server
           ./task-manager-linux-amd64 -workflow ci-demo
-          sha256sum task-manager-linux-amd64 > SHA256SUMS
+          go build -trimpath -o task-grpc-linux-amd64 ./cmd/grpc
+          sha256sum task-manager-linux-amd64 task-grpc-linux-amd64 > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: task-manager
           path: |
             services/task-manager/task-manager-linux-amd64
+            services/task-manager/task-grpc-linux-amd64
             services/task-manager/SHA256SUMS
           if-no-files-found: error
 
@@ -67,6 +81,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" task-manager-linux-amd64 SHA256SUMS \
+          gh release create "$GITHUB_REF_NAME" task-manager-linux-amd64 task-grpc-linux-amd64 SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
             --title "Task Manager $GITHUB_REF_NAME" --generate-notes

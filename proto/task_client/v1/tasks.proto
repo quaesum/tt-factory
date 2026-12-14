@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package task.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/quaesum/tt-factory/services/task-manager/gen/task/v1;taskv1";
+
+service TaskService {
+  rpc CreateTask(CreateTaskRequest) returns (Task);
+  rpc GetTask(GetTaskRequest) returns (Task);
+  rpc ListTasks(WorkflowRequest) returns (ListTasksResponse);
+  rpc CountTasks(WorkflowRequest) returns (CountTasksResponse);
+}
+
+message CreateTaskRequest {
+  string workflow_id = 1;
+  // Required: reuse this key when retrying the same creation request.
+  string idempotency_key = 2;
+}
+
+message GetTaskRequest {
+  string id = 1;
+}
+
+message WorkflowRequest {
+  string workflow_id = 1;
+}
+
+message Task {
+  string id = 1;
+  string workflow_id = 2;
+  string type = 3;
+  string status = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+
+message ListTasksResponse {
+  repeated Task tasks = 1;
+}
+
+message CountTasksResponse {
+  int64 count = 1;
+}
