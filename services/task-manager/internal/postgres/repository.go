@@ -73,3 +73,49 @@ func (r *Repository) ListByWorkflow(ctx context.Context, workflowID string) ([]t
 	}
 	return jobs, rows.Err()
 }
+
+func (r *Repository) Claim(ctx context.Context) (task.Task, error) {
+	res, err := scan(r.pool.QueryRow(ctx,
+		`WITH next_task AS (
+		SELECT id AS candidate_id
+		FROM tasks
+		WHERE status = $1
+		ORDER BY created_at ASC, id ASC
+		LIMIT 1
+		FOR UPDATE SKIP LOCKED
+		)
+		UPDATE tasks AS t
+		SET STATUS = $2
+		FROM next_task
+		WHERE t.id = next_task.candidate_id
+		RETURNING `+columns, task.Queued, task.Running))
+	if errors.Is(err, task.ErrNotFound) {
+		return task.Task{}, task.ErrNoTasks
+	}
+
+	return res, err
+}
+
+func (r *Repository) Complete(ctx context.Context, id string) error {
+	return r.finish(ctx, id, task.Succeeded)
+}
+
+func (r *Repository) Fail(ctx context.Context, id string) error {
+	return r.finish(ctx, id, task.Failed)
+}
+
+func (r *Repository) finish(ctx context.Context, id string, status task.Status) error {
+	result, err := r.pool.Exec(ctx,
+		`UPDATE tasks
+		SET status = $1
+		WHERE id = $2
+		AND status = $3;`, status, id, task.Running)
+	if err != nil {
+		return err
+	}
+
+	if result.RowsAffected() == 0 {
+		return task.ErrInvalidTransition
+	}
+	return nil
+}
