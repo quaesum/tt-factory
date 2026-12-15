@@ -11,6 +11,7 @@ PORT ?= 50051
 -include .env
 TT_DB_PORT ?= 5433
 DB_URL := postgres://tt@127.0.0.1:$(TT_DB_PORT)/tt_tasks?sslmode=disable
+TEST_DB_URL := postgres://tt@127.0.0.1:$(TT_DB_PORT)/tt_tasks_test?sslmode=disable
 
 .PHONY: help db-up db-down db-status db-logs migrate run test test-integration lint check count proto server client test-grpc health
 
@@ -27,7 +28,7 @@ help:
 	@echo 'make run               List demo tasks in PostgreSQL'
 	@echo 'make run ARGS="-workflow demo -count"'
 	@echo 'make test              Unit tests with race detector'
-	@echo 'make test-integration  Start DB, migrate and test PostgreSQL'
+	@echo 'make test-integration  Prepare the test database and run PostgreSQL tests'
 	@echo 'make lint              Check formatting and run go vet'
 	@echo 'make check             Lint and run both test suites'
 	@echo 'make count             Count workflow tasks in PostgreSQL'
@@ -59,8 +60,10 @@ run:
 test:
 	cd $(TM) && go test -race -count=$(COUNT) ./...
 
-test-integration: export TEST_DATABASE_URL := $(DB_URL)
+test-integration: export TEST_DATABASE_URL := $(TEST_DB_URL)
 test-integration: db-up
+	@printf '%s\n' "SELECT 'CREATE DATABASE tt_tasks_test' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'tt_tasks_test')" '\gexec' | \
+		docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U tt -d postgres
 	cd $(TM) && go test -race -count=$(COUNT) -tags=integration -v ./internal/postgres
 
 lint:
