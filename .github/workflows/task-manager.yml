@@ -48,6 +48,16 @@ jobs:
         run: |
           make proto
           git diff --exit-code -- services/task-manager/gen task_client/v1
+      - name: Pull PostgreSQL with a public ECR fallback
+        working-directory: .
+        run: |
+          image=$(docker compose config --images postgres)
+          export DOCKER_CONFIG="$(mktemp -d)"
+          if ! docker pull "$image"; then
+            mirror="public.ecr.aws/docker/library/$image"
+            docker pull "$mirror"
+            docker tag "$mirror" "$image"
+          fi
       - name: Lint, unit, PostgreSQL and Python gRPC tests
         working-directory: .
         run: make check
