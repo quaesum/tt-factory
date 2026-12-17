@@ -23,6 +23,7 @@ var (
 	ErrNotFound          = errors.New("task not found")
 	ErrKeyConflict       = errors.New("idempotency key already used for a different request")
 	ErrNoTasks           = errors.New("no task available")
+	ErrFinalization      = errors.New("task finalization failed")
 )
 
 type Task struct {
