@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"flag"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ func setupGRPCEnv(t *testing.T) GRPCConfig {
 		"TT_GRPC_PORT", "TT_WORKERS", "TT_EXECUTOR", "TT_EXECUTOR_MODE",
 		"TT_POLL_INTERVAL", "TT_GRACE_PERIOD", "TT_DEMO_DURATION", "DEMO_DATABASE_URL",
 		"TT_LEASE_INTERVAL", "TT_HEARTBEAT_INTERVAL", "TT_REAPER_INTERVAL",
+		"TT_MAX_ATTEMPTS", "TT_RETRY_INITIAL_DELAY", "TT_RETRY_MAX_DELAY",
 	} {
 		// Setenv restores the original value at cleanup, including an absent key.
 		t.Setenv(key, "")
@@ -36,6 +38,9 @@ func setupGRPCEnv(t *testing.T) GRPCConfig {
 		LeaseDuration:     30 * time.Second,
 		HeartbeatInterval: 10 * time.Second,
 		ReaperInterval:    10 * time.Second,
+		MaxAttempts:       5,
+		RetryInitialDelay: 5 * time.Second,
+		RetryMaxDelay:     5 * time.Minute,
 	}
 }
 
@@ -48,11 +53,18 @@ func TestParseGRPC(t *testing.T) {
 	custom := base
 	custom.Port, custom.PollInterval = 9000, 250*time.Millisecond
 	custom.GracePeriod, custom.DemoDuration = 90*time.Second, time.Second
+	retry := base
+	retry.MaxAttempts, retry.RetryInitialDelay, retry.RetryMaxDelay = 1, time.Microsecond, time.Microsecond
+	upper := base
+	upper.MaxAttempts = math.MaxInt32
 	for _, tt := range []struct {
 		name, env, args string
 		want            GRPCConfig
 	}{
 		{"defaults", "", "", base},
+		{"retry env", "TT_MAX_ATTEMPTS=1 TT_RETRY_INITIAL_DELAY=1us TT_RETRY_MAX_DELAY=1us", "", retry},
+		{"retry override", "TT_MAX_ATTEMPTS=9 TT_RETRY_INITIAL_DELAY=2s TT_RETRY_MAX_DELAY=1m", "-max-attempts 1 -retry-initial-delay 1us -retry-max-delay 1us", retry},
+		{"maximum attempts", "", "-max-attempts 2147483647", upper},
 		{"demo CLI", "", "-executor demo -workers 4", demo},
 		{"demo env", "TT_EXECUTOR=demo TT_WORKERS=4", "", demo},
 		{"explicit zero", "TT_EXECUTOR=demo TT_WORKERS=4", "-executor disabled -workers 0", base},
@@ -69,6 +81,14 @@ func TestParseGRPC(t *testing.T) {
 				t.Fatalf("ParseGRPC() = %+v, %v; want %+v", got, err, tt.want)
 			}
 		})
+	}
+}
+
+func TestDecimalFlags(t *testing.T) {
+	setupGRPCEnv(t)
+	cfg, err := ParseGRPC([]string{"-port=010", "-max-attempts=010"})
+	if err != nil || cfg.Port != 10 || cfg.MaxAttempts != 10 {
+		t.Fatalf("port=%d attempts=%d err=%v", cfg.Port, cfg.MaxAttempts, err)
 	}
 }
 
@@ -89,8 +109,22 @@ func TestParseGRPCInvalid(t *testing.T) {
 		{"disabled workers", "-workers 1", "", "", "workers"},
 		{"demo zero", "-executor demo", "DEMO_DATABASE_URL", "postgres://localhost/demo", "workers"},
 		{"poll", "-poll-interval 0s", "", "", "poll"},
+		{"zero heartbeat", "-heartbeat=0", "", "", "heartbeat"},
+		{"zero lease", "-lease-interval=0", "", "", "lease"},
+		{"late heartbeat", "-heartbeat=31s", "", "", "heartbeat"},
+		{"lease precision", "-lease-interval=1999ns -heartbeat=1500ns", "", "", "heartbeat"},
 		{"grace", "-grace-period -1s", "", "", "grace"},
 		{"duration", "-demo-duration 0s", "", "", "demo"},
+		{"zero attempts", "-max-attempts 0", "", "", "max attempts"},
+		{"negative attempts", "", "TT_MAX_ATTEMPTS", "-1", "max attempts"},
+		{"attempts overflow", "-max-attempts 2147483648", "", "", "max attempts"},
+		{"attempts wrap to one", "", "TT_MAX_ATTEMPTS", "4294967297", "max attempts"},
+		{"attempts underflow", "-max-attempts -4294967295", "", "", "max attempts"},
+		{"invalid attempts env", "", "TT_MAX_ATTEMPTS", "abc", "TT_MAX_ATTEMPTS"},
+		{"invalid initial retry env", "", "TT_RETRY_INITIAL_DELAY", "abc", "TT_RETRY_INITIAL_DELAY"},
+		{"invalid max retry env", "", "TT_RETRY_MAX_DELAY", "abc", "TT_RETRY_MAX_DELAY"},
+		{"short retry delay", "-retry-initial-delay 999ns", "", "", "initial retry delay"},
+		{"retry maximum below initial", "-retry-max-delay 4s", "", "", "maximum retry delay"},
 		{"invalid port env", "", "TT_GRPC_PORT", "abc", "TT_GRPC_PORT"},
 		{"empty workers env", "", "TT_WORKERS", "", "TT_WORKERS"},
 		{"invalid env before CLI", "-workers 0", "TT_WORKERS", "abc", "TT_WORKERS"},
@@ -110,6 +144,16 @@ func TestParseGRPCInvalid(t *testing.T) {
 				t.Errorf("missing conversion error: %v", err)
 			}
 		})
+	}
+}
+
+func TestGRPCConfigInvalidAttempts(t *testing.T) {
+	cfg := setupGRPCEnv(t)
+	for _, n := range []int32{0, -1} {
+		cfg.MaxAttempts = n
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("accepted MaxAttempts = %d", n)
+		}
 	}
 }
 
