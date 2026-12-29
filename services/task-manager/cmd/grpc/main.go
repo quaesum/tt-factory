@@ -14,56 +14,81 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	pb "github.com/quaesum/tt-factory/services/task-manager/gen/task/v1"
+	"github.com/quaesum/tt-factory/services/task-manager/internal/config"
 	"github.com/quaesum/tt-factory/services/task-manager/internal/grpcserver"
 	"github.com/quaesum/tt-factory/services/task-manager/internal/postgres"
 	"github.com/quaesum/tt-factory/services/task-manager/internal/task"
 	"google.golang.org/grpc"
 )
 
+const (
+	initialRestartDelay = time.Second
+	maxRestartDelay     = 30 * time.Second
+	stablePeriod        = 60 * time.Second
+)
+
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
-	port := flag.Int("port", 50051, "loopback port (0 selects a free port)")
-	flag.Parse()
-	if err := run(*port); err != nil {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(logger)
+	cfg, err := config.ParseGRPC(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		slog.Error("config parse failed", "error", err)
+		os.Exit(2)
+	}
+	if err := run(&cfg, logger); err != nil {
 		slog.Error("grpc server stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(port int) error {
-	url := os.Getenv("DATABASE_URL")
-	if url == "" {
-		return errors.New("DATABASE_URL is required")
-	}
+func run(cfg *config.GRPCConfig, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(startup, url)
+	dbPool, err := pgxpool.New(startup, cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
-	if _, err := pool.Exec(startup, "SELECT 1 FROM tasks LIMIT 0"); err != nil {
+	defer dbPool.Close()
+	if cfg.Executor == config.ExecutorDemo {
+		err = validateDemoDatabase(startup, dbPool)
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := dbPool.Exec(startup, "SELECT 1 FROM tasks LIMIT 0"); err != nil {
 		return fmt.Errorf("check PostgreSQL schema (make db-up): %w", err)
 	}
-	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	repo := postgres.NewRepository(dbPool)
+
+	workerPool, err := buildWorkerPool(*cfg, repo, logger)
 	if err != nil {
 		return err
 	}
-	server := grpc.NewServer()
-	service := task.NewService(postgres.NewRepository(pool))
-	pb.RegisterTaskServiceServer(server, grpcserver.New(service))
-	slog.Info("grpc ready", "address", listener.Addr().String())
-	done := make(chan error, 1)
-	go func() { done <- server.Serve(listener) }()
-	select {
-	case err := <-done:
+
+	reaper, err := buildReaper(*cfg, repo, logger)
+	if err != nil {
 		return err
-	case <-ctx.Done():
-		timer := time.AfterFunc(5*time.Second, server.Stop)
-		defer timer.Stop()
-		server.GracefulStop()
-		return nil
 	}
+
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.Port))
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+
+	service := task.NewService(repo)
+	handler := grpcserver.New(service)
+
+	server := grpc.NewServer()
+
+	pb.RegisterTaskServiceServer(server, handler)
+
+	slog.Info("grpc ready", "address", listener.Addr().String(), "executor", cfg.Executor, "workers", cfg.Workers)
+
+	return runComponents(ctx, server, listener, workerPool, reaper, cfg.GracePeriod)
 }
