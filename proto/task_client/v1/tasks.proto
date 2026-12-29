@@ -9,6 +9,8 @@ option go_package = "github.com/quaesum/tt-factory/services/task-manager/gen/tas
 service TaskService {
   rpc CreateTask(CreateTaskRequest) returns (Task);
   rpc GetTask(GetTaskRequest) returns (Task);
+  rpc CancelTask(CancelTaskRequest) returns (Task);
+  rpc ListTaskHistory(TaskHistoryRequest) returns (TaskHistoryResponse);
   rpc ListTasks(WorkflowRequest) returns (ListTasksResponse);
   rpc CountTasks(WorkflowRequest) returns (CountTasksResponse);
   rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
@@ -18,6 +20,33 @@ message CreateTaskRequest {
   string workflow_id = 1;
   // Required: reuse this key when retrying the same creation request.
   string idempotency_key = 2;
+  // Optional immutable version of the project used for this render.
+  string project_revision = 3;
+}
+
+message CancelTaskRequest {
+  string id = 1;
+}
+
+message TaskHistoryRequest {
+  string id = 1;
+  int32 page_size = 2;
+  int64 after_event_id = 3;
+}
+
+message TaskEvent {
+  int64 event_id = 1;
+  google.protobuf.Timestamp occurred_at = 2;
+  int32 attempt = 3;
+  string previous_status = 4;
+  string status = 5;
+  string reason = 6;
+  google.protobuf.Timestamp available_at = 7;
+}
+
+message TaskHistoryResponse {
+  repeated TaskEvent events = 1;
+  int64 next_after_event_id = 2;
 }
 
 message GetTaskRequest {
@@ -26,6 +55,9 @@ message GetTaskRequest {
 
 message WorkflowRequest {
   string workflow_id = 1;
+  // ListTasks only. Omit for a single response of at most 100 tasks.
+  int32 page_size = 2;
+  string after_id = 3;
 }
 
 message Task {
@@ -34,10 +66,13 @@ message Task {
   string type = 3;
   string status = 4;
   google.protobuf.Timestamp created_at = 5;
+  string project_revision = 6;
+  string request_fingerprint = 7;
 }
 
 message ListTasksResponse {
   repeated Task tasks = 1;
+  string next_after_id = 2;
 }
 
 message CountTasksResponse {
