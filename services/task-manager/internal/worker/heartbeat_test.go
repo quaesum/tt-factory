@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,6 +16,59 @@ type renewFunc func(context.Context, string, string, time.Duration) error
 
 func (f renewFunc) RenewLease(ctx context.Context, id, token string, duration time.Duration) error {
 	return f(ctx, id, token, duration)
+}
+
+func TestRenewalInterruptionDoesNotFinalize(t *testing.T) {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := testPoolConfig().workerConfig()
+				start := time.Now()
+				q := &processQueue{
+					renewFunc: func(ctx context.Context, _, _ string, _ time.Duration) error {
+						if cause == context.Canceled {
+							return cause
+						}
+						<-ctx.Done()
+						time.Sleep(15 * time.Second) // Driver cleanup exceeds the lease.
+						return ctx.Err()
+					},
+					save: func(context.Context, string, string, task.Status) error {
+						t.Error("unexpected finalization")
+						return nil
+					},
+				}
+				exec := executeFunc(func(ctx context.Context, _ task.Task) error {
+					<-ctx.Done()
+					if time.Since(start) >= cfg.LeaseDuration || !errors.Is(context.Cause(ctx), cause) {
+						t.Errorf("interrupted after %v: %v", time.Since(start), context.Cause(ctx))
+					}
+					return ctx.Err()
+				})
+				err := processWithLease(t.Context(), exec, q, task.ClaimedTask{}, cfg, slog.New(slog.DiscardHandler))
+				if !errors.Is(err, cause) || !errors.Is(err, errRenewal) {
+					t.Fatalf("unexpected interruption: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestTypedNilDependencies(t *testing.T) {
+	var q *fakeQueue
+	var executor *ErrorExecutor
+	var recoverer recoverFunc
+	log := slog.New(slog.DiscardHandler)
+	cfg := testPoolConfig()
+	if _, err := NewWorker(1, q, &ErrorExecutor{}, cfg.workerConfig(), log); err == nil {
+		t.Error("accepted nil queue")
+	}
+	if _, err := NewPool(cfg, &fakeQueue{}, executor, log); err == nil {
+		t.Error("accepted nil executor")
+	}
+	if _, err := NewReaper(recoverer, time.Second, 5, log); err == nil {
+		t.Error("accepted nil recoverer")
+	}
 }
 
 func TestHeartbeat(t *testing.T) {
@@ -57,7 +111,9 @@ func TestHeartbeat(t *testing.T) {
 				if tt.loseAt > 0 {
 					wantErr, wantTime = task.ErrLeaseLost, time.Duration(tt.loseAt)*interval
 				}
-				err := heartbeat(ctx, renew, job, lease, interval)
+				cfg := testPoolConfig().workerConfig()
+				cfg.LeaseDuration, cfg.HeartbeatInterval = lease, interval
+				err := heartbeat(ctx, renew, job, cfg, func(error) {})
 				if !errors.Is(err, wantErr) || calls != tt.wantCalls || time.Since(start) != wantTime {
 					t.Fatalf("heartbeat: err=%v calls=%d elapsed=%v; want %v, %d, %v",
 						err, calls, time.Since(start), wantErr, tt.wantCalls, wantTime)
@@ -79,7 +135,7 @@ func TestHeartbeatCancelDuringRenewal(t *testing.T) {
 			<-ctx.Done()
 			return ctx.Err()
 		})
-		err := heartbeat(ctx, renew, task.ClaimedTask{}, 30*time.Second, 10*time.Second)
+		err := heartbeat(ctx, renew, task.ClaimedTask{}, testPoolConfig().workerConfig(), func(error) {})
 		if !errors.Is(err, context.Canceled) || calls != 1 || time.Since(start) != 15*time.Second {
 			t.Fatalf("heartbeat: err=%v calls=%d elapsed=%v", err, calls, time.Since(start))
 		}
@@ -130,7 +186,7 @@ func TestExecuteWithHeartbeat(t *testing.T) {
 						return tt.executeErr
 					}
 				})
-				execErr, hbErr := executeWithHeartbeat(parent, execute, renew, job, 30*time.Second, 10*time.Second)
+				execErr, hbErr := executeWithHeartbeat(parent, execute, renew, job, testPoolConfig().workerConfig())
 				wantExec, wantHB := tt.executeErr, tt.renewErr
 				if tt.wantCause != nil {
 					wantExec = context.Canceled
@@ -166,7 +222,7 @@ func TestExecuteWithHeartbeatWaitsForRenewal(t *testing.T) {
 			return ctx.Err()
 		})
 		execErr, hbErr := executeWithHeartbeat(t.Context(), &SleepExecutor{Duration: 15 * time.Second},
-			renew, task.ClaimedTask{}, 30*time.Second, 10*time.Second)
+			renew, task.ClaimedTask{}, testPoolConfig().workerConfig())
 		if execErr != nil || !errors.Is(hbErr, context.Canceled) || time.Since(start) != 16*time.Second {
 			t.Fatalf("exec=%v heartbeat=%v elapsed=%v", execErr, hbErr, time.Since(start))
 		}

@@ -5,22 +5,26 @@ import (
 	"errors"
 	"log/slog"
 	"time"
+
+	"github.com/quaesum/tt-factory/services/task-manager/internal/task"
 )
 
 type Reaper struct {
-	queue    ExpiredTaskRequeuer
-	interval time.Duration
-	logger   *slog.Logger
+	queue       ExpiredTaskRecoverer
+	maxAttempts int32
+	interval    time.Duration
+	logger      *slog.Logger
 }
 
-type ExpiredTaskRequeuer interface {
-	RequeueExpired(ctx context.Context) (int64, error)
+type ExpiredTaskRecoverer interface {
+	RecoverExpired(ctx context.Context, maxAttempts int32) (task.RecoveryResult, error)
 }
 
-func NewReaper(queue ExpiredTaskRequeuer, interval time.Duration, logger *slog.Logger) (*Reaper, error) {
+func NewReaper(queue ExpiredTaskRecoverer, interval time.Duration, maxAttempts int32, logger *slog.Logger) (*Reaper, error) {
 	err := errors.Join(
 		mustNotBeNil("queue", queue),
 		mustBePositive("interval", interval),
+		mustBePositive("max attempts", maxAttempts),
 	)
 	if logger == nil {
 		return nil, errors.New("logger is required")
@@ -30,9 +34,10 @@ func NewReaper(queue ExpiredTaskRequeuer, interval time.Duration, logger *slog.L
 	}
 	logger = logger.With("component", "reaper")
 	return &Reaper{
-		queue:    queue,
-		interval: interval,
-		logger:   logger,
+		queue:       queue,
+		maxAttempts: maxAttempts,
+		interval:    interval,
+		logger:      logger,
 	}, nil
 }
 
@@ -51,17 +56,18 @@ func (r *Reaper) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			count, err := r.queue.RequeueExpired(ctx)
+			result, err := r.queue.RecoverExpired(ctx, r.maxAttempts)
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
 
-				r.logger.Error("failed to requeue expired tasks", "error", err)
+				r.logger.Error("failed to recover expired tasks", "error", err)
 				continue
 			}
-			if count > 0 {
-				r.logger.Info("expired tasks requeued", "count", count)
+			if result != (task.RecoveryResult{}) {
+				r.logger.Info("expired tasks recovered", "requeued", result.Requeued, "failed", result.Failed,
+					"cancelled", result.Cancelled, "succeeded", result.Succeeded)
 			}
 		}
 	}

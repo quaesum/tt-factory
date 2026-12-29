@@ -44,7 +44,7 @@ func main() {
 	}
 }
 
-func run(cfg *config.GRPCConfig, logger *slog.Logger) error {
+func run(cfg *config.GRPCConfig, logger *slog.Logger) (runErr error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -53,17 +53,28 @@ func run(cfg *config.GRPCConfig, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	defer dbPool.Close()
+	defer func() {
+		done := make(chan struct{})
+		go func() {
+			dbPool.Close()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(forceStopTimeout):
+			runErr = errors.Join(runErr, errors.New("database pool close timed out"))
+		}
+	}()
 	if cfg.Executor == config.ExecutorDemo {
 		err = validateDemoDatabase(startup, dbPool)
 		if err != nil {
 			return err
 		}
 	}
-	if _, err := dbPool.Exec(startup, "SELECT 1 FROM tasks LIMIT 0"); err != nil {
+	repo := postgres.NewRepository(dbPool)
+	if err := repo.CheckReady(startup); err != nil {
 		return fmt.Errorf("check PostgreSQL schema (make db-up): %w", err)
 	}
-	repo := postgres.NewRepository(dbPool)
 
 	workerPool, err := buildWorkerPool(*cfg, repo, logger)
 	if err != nil {
@@ -79,10 +90,14 @@ func run(cfg *config.GRPCConfig, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	defer listener.Close()
+	defer func() {
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			logger.Warn("close listener", "error", err)
+		}
+	}()
 
 	service := task.NewService(repo)
-	handler := grpcserver.New(service)
+	handler := grpcserver.New(service, repo.CheckReady)
 
 	server := grpc.NewServer()
 

@@ -37,14 +37,23 @@ func run(cfg config.Config, log *slog.Logger) error {
 	}
 	service := task.NewService(repo)
 	if cfg.List {
-		jobs, err := service.ListByWorkflow(ctx, cfg.WorkflowID)
-		if err != nil {
-			return err
+		var after string
+		count := 0
+		for {
+			jobs, next, err := service.ListPage(ctx, cfg.WorkflowID, after, task.MaxPageSize)
+			if err != nil {
+				return err
+			}
+			for _, job := range jobs {
+				log.Info("task", "task_id", job.ID, "status", job.Status, "created_at", job.CreatedAt)
+			}
+			count += len(jobs)
+			if next == "" {
+				break
+			}
+			after = next
 		}
-		for _, job := range jobs {
-			log.Info("task", "task_id", job.ID, "status", job.Status, "created_at", job.CreatedAt)
-		}
-		log.Info("workflow tasks", "backend", backend, "workflow_id", cfg.WorkflowID, "count", len(jobs))
+		log.Info("workflow tasks", "backend", backend, "workflow_id", cfg.WorkflowID, "count", count)
 		return nil
 	}
 	if cfg.TaskID != "" {

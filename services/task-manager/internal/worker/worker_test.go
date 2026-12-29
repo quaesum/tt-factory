@@ -46,7 +46,16 @@ type fakeQueue struct {
 	err   error
 }
 
-func (q *fakeQueue) ClaimWithLease(ctx context.Context, duration time.Duration) (task.ClaimedTask, error) {
+func (*fakeQueue) RecordSuccessWithLease(context.Context, string, string) error { return nil }
+func (*fakeQueue) ConfirmCancelWithLease(context.Context, string, string) error {
+	panic("unexpected cancellation")
+}
+
+func (*fakeQueue) RetryWithLease(context.Context, string, string, time.Duration) error {
+	panic("unexpected RetryWithLease call")
+}
+
+func (q *fakeQueue) ClaimWithLease(ctx context.Context, duration time.Duration, _ int32) (task.ClaimedTask, error) {
 	if q.claim != nil {
 		job, err := q.claim(ctx)
 		if err != nil {
@@ -131,7 +140,8 @@ func TestNewWorkerLeaseConfig(t *testing.T) {
 		{time.Second, time.Second, false},
 		{time.Second, 2 * time.Second, false},
 	} {
-		cfg := WorkerConfig{PollInterval: time.Second, LeaseDuration: tt.lease, HeartbeatInterval: tt.heartbeat}
+		cfg := testPoolConfig().workerConfig()
+		cfg.LeaseDuration, cfg.HeartbeatInterval = tt.lease, tt.heartbeat
 		w, err := NewWorker(1, &fakeQueue{}, &ErrorExecutor{}, cfg, slog.New(slog.DiscardHandler))
 		if (err == nil) != tt.valid || (w != nil) != tt.valid {
 			t.Errorf("config %+v: worker=%v error=%v", cfg, w, err)
@@ -201,7 +211,7 @@ func TestProcess(t *testing.T) {
 				return err
 			}))
 			claimed := task.ClaimedTask{Task: job, LeaseToken: "token-" + job.ID}
-			if err := processWithLease(ctx, w.executor, q, claimed, w.config.LeaseDuration, w.config.HeartbeatInterval, w.logger); !errors.Is(err, tt.saveErr) {
+			if err := processWithLease(ctx, w.executor, q, claimed, w.config, w.logger); !errors.Is(err, tt.saveErr) {
 				t.Fatalf("process() = %v, want %v", err, tt.saveErr)
 			}
 			if calls != 1 || q.calls != 1 || q.id != job.ID || q.state != tt.state {
@@ -223,7 +233,7 @@ func TestProcessInterrupted(t *testing.T) {
 	}))
 	for range 2 {
 		job := task.ClaimedTask{Task: task.Task{ID: "abc"}, LeaseToken: "token-abc"}
-		if err := processWithLease(ctx, w.executor, q, job, w.config.LeaseDuration, w.config.HeartbeatInterval, w.logger); !errors.Is(err, context.Canceled) {
+		if err := processWithLease(ctx, w.executor, q, job, w.config, w.logger); !errors.Is(err, context.Canceled) {
 			t.Fatalf("process() = %v, want context.Canceled", err)
 		}
 	}

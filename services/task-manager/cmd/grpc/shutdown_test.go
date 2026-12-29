@@ -7,6 +7,17 @@ import (
 	"time"
 )
 
+func TestHungComponent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		calls := 0
+		err := waitForComponents(nil, make(chan error), nil, time.Second, func() { calls++ })
+		if !errors.Is(err, errShutdownTimeout) || calls != 1 || time.Since(start) != time.Second+forceStopTimeout {
+			t.Fatalf("err=%v calls=%d elapsed=%v", err, calls, time.Since(start))
+		}
+	})
+}
+
 func TestWaitForComponents(t *testing.T) {
 	grpcErr := errors.New("grpc failed")
 	poolErr := errors.New("pool failed")

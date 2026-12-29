@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/quaesum/tt-factory/services/task-manager/internal/task"
 )
@@ -59,7 +60,7 @@ func TestConcurrentCreate(t *testing.T) {
 	if _, err := s.Create(ctx, project+"-other"); err != nil {
 		t.Fatal(err)
 	}
-	if jobs, err := s.ListByWorkflow(ctx, project); err != nil || len(jobs) != 1 || jobs[0] != first {
+	if jobs, _, err := s.ListPage(ctx, project, "", task.MaxPageSize); err != nil || len(jobs) != 1 || jobs[0] != first {
 		t.Fatalf("list: %+v, %v", jobs, err)
 	}
 }
@@ -96,12 +97,17 @@ func TestCountByWorkflow(t *testing.T) {
 	}
 }
 
+func claimTask(repo *Repository, ctx context.Context) (task.Task, error) {
+	job, err := repo.ClaimWithLease(ctx, time.Minute, 5)
+	return job.Task, err
+}
+
 func TestClaimEmpty(t *testing.T) {
 	repo := newTestRepository(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	got, err := repo.Claim(ctx)
+	got, err := claimTask(repo, ctx)
 	if !errors.Is(err, task.ErrNoTasks) || got != (task.Task{}) {
 		t.Fatalf("Claim() = %+v, %v; want empty task, ErrNoTasks", got, err)
 	}
@@ -121,13 +127,13 @@ func TestClaim(t *testing.T) {
 	}
 
 	want.Status = task.Running
-	if got, err := repo.Claim(ctx); err != nil || got != want {
+	if got, err := claimTask(repo, ctx); err != nil || got != want {
 		t.Fatalf("Claim() = %+v, %v; want %+v, nil", got, err, want)
 	}
 	if stored, err := repo.Get(ctx, want.ID); err != nil || stored != want {
 		t.Fatalf("Get() after claim = %+v, %v; want %+v, nil", stored, err, want)
 	}
-	if got, err := repo.Claim(ctx); !errors.Is(err, task.ErrNoTasks) || got != (task.Task{}) {
+	if got, err := claimTask(repo, ctx); !errors.Is(err, task.ErrNoTasks) || got != (task.Task{}) {
 		t.Fatalf("second Claim() = %+v, %v; want empty task, ErrNoTasks", got, err)
 	}
 }
@@ -144,7 +150,7 @@ func TestClaimCancelledContext(t *testing.T) {
 	cancelled, stop := context.WithCancel(ctx)
 	stop()
 
-	if got, err := repo.Claim(cancelled); !errors.Is(err, context.Canceled) || got != (task.Task{}) {
+	if got, err := claimTask(repo, cancelled); !errors.Is(err, context.Canceled) || got != (task.Task{}) {
 		t.Fatalf("Claim() = %+v, %v; want empty task, context.Canceled", got, err)
 	}
 	if stored, err := repo.Get(ctx, want.ID); err != nil || stored != want {
@@ -175,9 +181,12 @@ func TestClaimOrder(t *testing.T) {
 	last := insertClaimTask(t, ctx, repo, 2, now, task.Queued)
 	second := insertClaimTask(t, ctx, repo, 1, now, task.Queued)
 	first := insertClaimTask(t, ctx, repo, 3, now.Add(-time.Second), task.Queued)
+	if _, err := repo.pool.Exec(ctx, `UPDATE tasks SET available_at = now()`); err != nil {
+		t.Fatal(err)
+	}
 	for i, want := range []task.Task{first, second, last} {
 		want.Status = task.Running
-		if got, err := repo.Claim(ctx); err != nil || got != want {
+		if got, err := claimTask(repo, ctx); err != nil || got != want {
 			t.Fatalf("claim %d = %+v, %v; want %+v", i+1, got, err, want)
 		}
 	}
@@ -192,7 +201,7 @@ func TestClaimIgnoresNonQueued(t *testing.T) {
 	for i, status := range statuses {
 		insertClaimTask(t, ctx, repo, i+1, time.Unix(0, 0).UTC(), status)
 	}
-	if got, err := repo.Claim(ctx); !errors.Is(err, task.ErrNoTasks) || got != (task.Task{}) {
+	if got, err := claimTask(repo, ctx); !errors.Is(err, task.ErrNoTasks) || got != (task.Task{}) {
 		t.Fatalf("Claim() = %+v, %v; want empty task, ErrNoTasks", got, err)
 	}
 }
@@ -223,7 +232,7 @@ func TestClaimConcurrent(t *testing.T) {
 	for range attempts {
 		go func() {
 			<-start
-			job, err := repo.Claim(ctx)
+			job, err := claimTask(repo, ctx)
 			results <- result{job, err}
 		}()
 	}
@@ -252,7 +261,7 @@ func TestClaimWithLeaseInvalidDuration(t *testing.T) {
 	// Validation must happen before any attempt to access the pool.
 	repo := &Repository{}
 	for _, d := range []time.Duration{-time.Second, 0, time.Microsecond - 1} {
-		got, err := repo.ClaimWithLease(t.Context(), d)
+		got, err := repo.ClaimWithLease(t.Context(), d, 5)
 		if !errors.Is(err, task.ErrLeaseDuration) || got != (task.ClaimedTask{}) {
 			t.Errorf("ClaimWithLease(%v) = %+v, %v; want empty task, ErrLeaseDuration", d, got, err)
 		}
@@ -276,7 +285,7 @@ func TestClaimWithLease(t *testing.T) {
 	want.Status = task.Running
 	const duration = 30*time.Second + 456*time.Millisecond + 123*time.Microsecond
 	before := dbTime()
-	got, err := repo.ClaimWithLease(ctx, duration)
+	got, err := repo.ClaimWithLease(ctx, duration, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +308,7 @@ func TestClaimWithLease(t *testing.T) {
 	if status != task.Running || token != got.LeaseToken || !expires.Equal(got.LeaseExpiresAt) {
 		t.Fatalf("stored lease = %s, %s, %v; claim = %+v", status, token, expires, got)
 	}
-	next, err := repo.ClaimWithLease(ctx, duration)
+	next, err := repo.ClaimWithLease(ctx, duration, 5)
 	if !errors.Is(err, task.ErrNoTasks) || next != (task.ClaimedTask{}) {
 		t.Fatalf("second claim = %+v, %v; want empty task, ErrNoTasks", next, err)
 	}
@@ -324,7 +333,7 @@ func TestClaimWithLeaseConcurrent(t *testing.T) {
 	for range attempts {
 		go func() {
 			<-start
-			job, err := repo.ClaimWithLease(ctx, time.Minute)
+			job, err := repo.ClaimWithLease(ctx, time.Minute, 5)
 			results <- result{job, err}
 		}()
 	}
@@ -365,7 +374,7 @@ func TestRenewLease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	insertClaimTask(t, ctx, repo, 1, time.Now(), task.Queued)
-	job, err := repo.ClaimWithLease(ctx, time.Minute)
+	job, err := repo.ClaimWithLease(ctx, time.Minute, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,7 +444,7 @@ func TestRenewLeaseDatabaseError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	insertClaimTask(t, ctx, repo, 1, time.Now(), task.Queued)
-	job, err := repo.ClaimWithLease(ctx, time.Minute)
+	job, err := repo.ClaimWithLease(ctx, time.Minute, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +471,11 @@ func TestClaimSkipLocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() {
+		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			t.Error(err)
+		}
+	}()
 	var locked bool
 	if err := tx.QueryRow(ctx, "SELECT true FROM tasks WHERE id = $1 FOR UPDATE", first.ID).Scan(&locked); err != nil {
 		t.Fatal(err)
@@ -472,17 +485,17 @@ func TestClaimSkipLocked(t *testing.T) {
 	claimCtx, stop := context.WithTimeout(ctx, 2*time.Second)
 	defer stop()
 	second.Status = task.Running
-	if got, err := repo.Claim(claimCtx); err != nil || got != second {
+	if got, err := claimTask(repo, claimCtx); err != nil || got != second {
 		t.Fatalf("claim with oldest locked = %+v, %v; want %+v", got, err, second)
 	}
-	if got, err := repo.Claim(claimCtx); !errors.Is(err, task.ErrNoTasks) || got != (task.Task{}) {
+	if got, err := claimTask(repo, claimCtx); !errors.Is(err, task.ErrNoTasks) || got != (task.Task{}) {
 		t.Fatalf("claim with all candidates locked = %+v, %v; want empty task, ErrNoTasks", got, err)
 	}
 	if err := tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	first.Status = task.Running
-	if got, err := repo.Claim(ctx); err != nil || got != first {
+	if got, err := claimTask(repo, ctx); err != nil || got != first {
 		t.Fatalf("claim after rollback = %+v, %v; want %+v", got, err, first)
 	}
 }
@@ -499,7 +512,7 @@ func TestClaimDatabaseError(t *testing.T) {
 	if _, err := repo.pool.Exec(ctx, `ALTER TABLE tasks ADD CONSTRAINT reject_running CHECK (status <> 'running')`); err != nil {
 		t.Fatal(err)
 	}
-	_, err = repo.Claim(ctx)
+	_, err = claimTask(repo, ctx)
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.ConstraintName != "reject_running" {
 		t.Fatalf("Claim() error = %v; want reject_running constraint violation", err)
@@ -510,14 +523,14 @@ func TestClaimDatabaseError(t *testing.T) {
 }
 
 func TestComplete(t *testing.T) {
-	testFinish(t, (*Repository).Complete, task.Succeeded)
+	testFinish(t, (*Repository).CompleteWithLease, task.Succeeded)
 }
 
 func TestFail(t *testing.T) {
-	testFinish(t, (*Repository).Fail, task.Failed)
+	testFinish(t, (*Repository).FailWithLease, task.Failed)
 }
 
-func testFinish(t *testing.T, finish func(*Repository, context.Context, string) error, status task.Status) {
+func testFinish(t *testing.T, finish func(*Repository, context.Context, string, string) error, status task.Status) {
 	t.Helper()
 	repo := newTestRepository(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -527,11 +540,12 @@ func testFinish(t *testing.T, finish func(*Repository, context.Context, string) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := repo.Claim(ctx); err != nil || got.ID != want.ID || got.Status != task.Running {
+	got, err := repo.ClaimWithLease(ctx, time.Minute, 5)
+	if err != nil || got.ID != want.ID || got.Status != task.Running {
 		t.Fatalf("Claim() = %+v, %v; want running task %s", got, err, want.ID)
 	}
 	other := insertClaimTask(t, ctx, repo, 1, time.Unix(0, 0).UTC(), task.Running)
-	if err := finish(repo, ctx, want.ID); err != nil {
+	if err := finish(repo, ctx, want.ID, got.LeaseToken); err != nil {
 		t.Fatal(err)
 	}
 	want.Status = status
@@ -547,17 +561,18 @@ func TestInvalidTransition(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
+	const token = "00000000-0000-0000-0000-000000000001"
 	for opIndex, op := range []struct {
 		name   string
-		finish func(context.Context, string) error
+		finish func(context.Context, string, string) error
 	}{
-		{"Complete", repo.Complete},
-		{"Fail", repo.Fail},
+		{"Complete", repo.CompleteWithLease},
+		{"Fail", repo.FailWithLease},
 	} {
 		t.Run(op.name, func(t *testing.T) {
 			t.Run("missing", func(t *testing.T) {
-				if err := op.finish(ctx, "00000000000000000000000000000000"); !errors.Is(err, task.ErrInvalidTransition) {
-					t.Fatalf("got %v, want ErrInvalidTransition", err)
+				if err := op.finish(ctx, "00000000000000000000000000000000", token); !errors.Is(err, task.ErrLeaseLost) {
+					t.Fatalf("got %v, want ErrLeaseLost", err)
 				}
 			})
 			statuses := []task.Status{task.Queued, task.Succeeded, task.Failed, "cancelling", "cancelled"}
@@ -565,8 +580,15 @@ func TestInvalidTransition(t *testing.T) {
 				t.Run(string(status), func(t *testing.T) {
 					id := opIndex*len(statuses) + i + 1
 					want := insertClaimTask(t, ctx, repo, id, time.Unix(0, 0).UTC(), status)
-					if err := op.finish(ctx, want.ID); !errors.Is(err, task.ErrInvalidTransition) {
-						t.Fatalf("got %v, want ErrInvalidTransition", err)
+					if _, err := repo.pool.Exec(ctx, `UPDATE tasks SET lease_token=$1, lease_expires_at=now()+interval '1 minute' WHERE id=$2`, token, want.ID); err != nil {
+						t.Fatal(err)
+					}
+					wantErr := task.ErrLeaseLost
+					if status == task.Cancelling {
+						wantErr = task.ErrCancelRequested
+					}
+					if err := op.finish(ctx, want.ID, token); !errors.Is(err, wantErr) {
+						t.Fatalf("got %v, want %v", err, wantErr)
 					}
 					if got, err := repo.Get(ctx, want.ID); err != nil || got != want {
 						t.Fatalf("Get() = %+v, %v; want unchanged %+v", got, err, want)
@@ -585,49 +607,14 @@ func TestFinishCancelledContext(t *testing.T) {
 	cancelled, stop := context.WithCancel(ctx)
 	stop()
 
-	if err := repo.Complete(cancelled, want.ID); !errors.Is(err, context.Canceled) {
+	if err := repo.CompleteWithLease(cancelled, want.ID, want.ID); !errors.Is(err, context.Canceled) {
 		t.Errorf("Complete() = %v, want context.Canceled", err)
 	}
-	if err := repo.Fail(cancelled, want.ID); !errors.Is(err, context.Canceled) {
+	if err := repo.FailWithLease(cancelled, want.ID, want.ID); !errors.Is(err, context.Canceled) {
 		t.Errorf("Fail() = %v, want context.Canceled", err)
 	}
 	if got, err := repo.Get(ctx, want.ID); err != nil || got != want {
 		t.Fatalf("Get() = %+v, %v; want unchanged %+v", got, err, want)
-	}
-}
-
-func TestConcurrentFinish(t *testing.T) {
-	repo := newTestRepository(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	want := insertClaimTask(t, ctx, repo, 1, time.Unix(0, 0).UTC(), task.Running)
-
-	type result struct {
-		status task.Status
-		err    error
-	}
-	start := make(chan struct{})
-	results := make(chan result, 2)
-	go func() {
-		<-start
-		results <- result{task.Succeeded, repo.Complete(ctx, want.ID)}
-	}()
-	go func() {
-		<-start
-		results <- result{task.Failed, repo.Fail(ctx, want.ID)}
-	}()
-	close(start)
-
-	winner, loser := <-results, <-results
-	if winner.err != nil {
-		winner, loser = loser, winner
-	}
-	if winner.err != nil || !errors.Is(loser.err, task.ErrInvalidTransition) {
-		t.Fatalf("expected one success and one ErrInvalidTransition, got %v and %v", winner.err, loser.err)
-	}
-	want.Status = winner.status
-	if got, err := repo.Get(ctx, want.ID); err != nil || got != want {
-		t.Fatalf("Get() = %+v, %v; want winning result %+v", got, err, want)
 	}
 }
 
@@ -659,7 +646,7 @@ func TestFinishWithLease(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			want := insertClaimTask(t, ctx, repo, 1, time.Unix(0, 0).UTC(), task.Queued)
-			job, err := repo.ClaimWithLease(ctx, time.Minute)
+			job, err := repo.ClaimWithLease(ctx, time.Minute, 5)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -696,7 +683,7 @@ func TestFinishWithExpiredLease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	insertClaimTask(t, ctx, repo, 1, time.Unix(0, 0).UTC(), task.Queued)
-	job, err := repo.ClaimWithLease(ctx, time.Minute)
+	job, err := repo.ClaimWithLease(ctx, time.Minute, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -721,7 +708,7 @@ func TestConcurrentFinishWithLease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	want := insertClaimTask(t, ctx, repo, 1, time.Unix(0, 0).UTC(), task.Queued)
-	job, err := repo.ClaimWithLease(ctx, time.Minute)
+	job, err := repo.ClaimWithLease(ctx, time.Minute, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -751,7 +738,7 @@ func TestConcurrentFinishWithLease(t *testing.T) {
 	assertLeaseFinalized(t, ctx, repo, want)
 }
 
-func TestRequeueExpired(t *testing.T) {
+func TestRecoverExpired(t *testing.T) {
 	repo := newTestRepository(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -769,6 +756,8 @@ func TestRequeueExpired(t *testing.T) {
 			seconds = 60
 		case 3:
 			continue // Legacy running task without a lease.
+		case 7:
+			seconds = 60 // An active cancellation still belongs to the worker.
 		}
 		// Expired timestamps on non-running rows exercise the status predicate.
 		if _, err := repo.pool.Exec(ctx, `
@@ -792,12 +781,12 @@ func TestRequeueExpired(t *testing.T) {
 	before := unchangedRows()
 	cancelled, stop := context.WithCancel(ctx)
 	stop()
-	if n, err := repo.RequeueExpired(cancelled); n != 0 || !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled RequeueExpired() = %d, %v", n, err)
+	if n, err := repo.RecoverExpired(cancelled, 5); n != (task.RecoveryResult{}) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled RecoverExpired() = %+v, %v", n, err)
 	}
 	for _, want := range []int64{2, 0} {
-		if n, err := repo.RequeueExpired(ctx); err != nil || n != want {
-			t.Fatalf("RequeueExpired() = %d, %v; want %d, nil", n, err, want)
+		if n, err := repo.RecoverExpired(ctx, 5); err != nil || n != (task.RecoveryResult{Requeued: want}) {
+			t.Fatalf("RecoverExpired() = %+v, %v; want %d, nil", n, err, want)
 		}
 		for _, job := range expired {
 			assertLeaseFinalized(t, ctx, repo, job)
@@ -813,7 +802,7 @@ func TestLeaseReclaimRejectsPreviousOwner(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	want := insertClaimTask(t, ctx, repo, 1, time.Unix(0, 0).UTC(), task.Queued)
-	a, err := repo.ClaimWithLease(ctx, time.Minute)
+	a, err := repo.ClaimWithLease(ctx, time.Minute, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -821,10 +810,10 @@ func TestLeaseReclaimRejectsPreviousOwner(t *testing.T) {
 		UPDATE tasks SET lease_expires_at = now() - INTERVAL '1 second' WHERE id = $1`, a.ID); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := repo.RequeueExpired(ctx); err != nil || n != 1 {
-		t.Fatalf("RequeueExpired() = %d, %v; want 1, nil", n, err)
+	if n, err := repo.RecoverExpired(ctx, 5); err != nil || n != (task.RecoveryResult{Requeued: 1}) {
+		t.Fatalf("RecoverExpired() = %+v, %v; want 1, nil", n, err)
 	}
-	b, err := repo.ClaimWithLease(ctx, time.Minute)
+	b, err := repo.ClaimWithLease(ctx, time.Minute, 5)
 	if err != nil {
 		t.Fatal(err)
 	}

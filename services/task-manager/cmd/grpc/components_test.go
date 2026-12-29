@@ -17,7 +17,7 @@ type demoQueue struct {
 	completed string
 }
 
-func (q *demoQueue) ClaimWithLease(context.Context, time.Duration) (task.ClaimedTask, error) {
+func (q *demoQueue) ClaimWithLease(context.Context, time.Duration, int32) (task.ClaimedTask, error) {
 	q.stop()
 	return task.ClaimedTask{Task: task.Task{ID: "demo", Status: task.Running}, LeaseToken: "demo-token"}, nil
 }
@@ -34,6 +34,15 @@ func (q *demoQueue) CompleteWithLease(_ context.Context, id, token string) error
 	return nil
 }
 
+func (*demoQueue) RecordSuccessWithLease(context.Context, string, string) error { return nil }
+func (*demoQueue) ConfirmCancelWithLease(context.Context, string, string) error {
+	panic("unexpected cancellation")
+}
+
+func (*demoQueue) RetryWithLease(context.Context, string, string, time.Duration) error {
+	panic("unexpected RetryWithLease call")
+}
+
 func (q *demoQueue) FailWithLease(context.Context, string, string) error {
 	return nil
 }
@@ -47,6 +56,9 @@ func TestBuildWorkerPool(t *testing.T) {
 		DemoDuration:      3 * time.Second,
 		LeaseDuration:     30 * time.Second,
 		HeartbeatInterval: 10 * time.Second,
+		MaxAttempts:       7,
+		RetryInitialDelay: 2 * time.Second,
+		RetryMaxDelay:     20 * time.Second,
 	}
 	t.Run("disabled", func(t *testing.T) {
 		pool, err := buildWorkerPool(config.GRPCConfig{Executor: config.ExecutorDisabled}, nil, nil)
@@ -77,6 +89,9 @@ func TestBuildWorkerPool(t *testing.T) {
 		{"unknown mode", "custom", func(c *config.GRPCConfig) { c.Executor = "custom" }},
 		{"invalid demo duration", "duration", func(c *config.GRPCConfig) { c.DemoDuration = 0 }},
 		{"invalid worker count", "worker count", func(c *config.GRPCConfig) { c.Workers = 0 }},
+		{"attempt limit", "max attempts", func(c *config.GRPCConfig) { c.MaxAttempts = 0 }},
+		{"initial retry", "initial retry delay", func(c *config.GRPCConfig) { c.RetryInitialDelay = time.Nanosecond }},
+		{"maximum retry", "max delay", func(c *config.GRPCConfig) { c.RetryMaxDelay = time.Second }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			invalid := cfg
@@ -87,4 +102,34 @@ func TestBuildWorkerPool(t *testing.T) {
 			}
 		})
 	}
+}
+
+type recoveryQueue struct {
+	stop  context.CancelFunc
+	limit int32
+}
+
+func (q *recoveryQueue) RecoverExpired(_ context.Context, limit int32) (task.RecoveryResult, error) {
+	q.limit = limit
+	q.stop()
+	return task.RecoveryResult{Failed: 1}, nil
+}
+
+func TestBuildReaper(t *testing.T) {
+	if r, err := buildReaper(config.GRPCConfig{Executor: config.ExecutorDisabled}, nil, nil); r != nil || err != nil {
+		t.Fatalf("disabled: got %T, %v", r, err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		q := &recoveryQueue{stop: stop}
+		cfg := config.GRPCConfig{Executor: config.ExecutorDemo, ReaperInterval: time.Second, MaxAttempts: 9}
+		r, err := buildReaper(cfg, q, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Run(ctx); err != context.Canceled || q.limit != cfg.MaxAttempts {
+			t.Fatalf("Run: err=%v, limit=%d", err, q.limit)
+		}
+	})
 }

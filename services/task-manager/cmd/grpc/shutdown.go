@@ -5,12 +5,15 @@ import (
 	"time"
 )
 
-func waitForComponents(grpcDone <-chan error, poolDone <-chan error, reaperDone <-chan error, gracePeriod time.Duration, forceStop func()) error {
+const forceStopTimeout = 6 * time.Second
 
+var errShutdownTimeout = errors.New("components did not stop after forced cancellation")
+
+func waitForComponents(grpcDone <-chan error, poolDone <-chan error, reaperDone <-chan error, gracePeriod time.Duration, forceStop func()) error {
 	timer := time.NewTimer(gracePeriod)
 	defer timer.Stop()
 
-	timeout := timer.C
+	forced := false
 	var err error
 	for grpcDone != nil || poolDone != nil || reaperDone != nil {
 		select {
@@ -23,11 +26,14 @@ func waitForComponents(grpcDone <-chan error, poolDone <-chan error, reaperDone 
 		case e := <-reaperDone:
 			err = errors.Join(err, e)
 			reaperDone = nil
-		case <-timeout:
+		case <-timer.C:
+			if forced {
+				return errors.Join(err, errShutdownTimeout)
+			}
 			forceStop()
-			timeout = nil
+			forced = true
+			timer.Reset(forceStopTimeout)
 		}
 	}
 	return err
-
 }

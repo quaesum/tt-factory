@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/quaesum/tt-factory/services/task-manager/internal/config"
@@ -122,16 +121,19 @@ func runComponents(ctx context.Context, server grpcRunner, listener net.Listener
 		grpcStop <- err
 	}()
 
-	var wg sync.WaitGroup
-
+	forced := make(chan struct{})
+	var forceDeadline time.Time
 	forceStop := func() {
+		forceDeadline = time.Now().Add(forceStopTimeout)
 		slog.Warn(
 			"grace period exceeded",
 			"grace_period", gracePeriod,
 		)
 		executionCancel()
-		wg.Go(server.Stop)
-
+		go func() {
+			server.Stop()
+			close(forced)
+		}()
 	}
 
 	shutdownErr := waitForComponents(
@@ -142,9 +144,16 @@ func runComponents(ctx context.Context, server grpcRunner, listener net.Listener
 		forceStop,
 	)
 
-	wg.Wait()
-
-	slog.Info("application stopped")
+	if executionCtx.Err() != nil && !errors.Is(shutdownErr, errShutdownTimeout) {
+		select {
+		case <-forced:
+		case <-time.After(time.Until(forceDeadline)):
+			shutdownErr = errors.Join(shutdownErr, errShutdownTimeout)
+		}
+	}
+	if !errors.Is(shutdownErr, errShutdownTimeout) {
+		slog.Info("application stopped")
+	}
 
 	return errors.Join(componentErr, shutdownErr)
 }
@@ -175,6 +184,11 @@ func buildWorkerPool(cfg config.GRPCConfig, queue worker.LeaseQueue, logger *slo
 		StablePeriod:        stablePeriod,
 		HeartbeatInterval:   cfg.HeartbeatInterval,
 		LeaseDuration:       cfg.LeaseDuration,
+		RetryPolicy: worker.RetryPolicy{
+			MaxAttempts:  cfg.MaxAttempts,
+			InitialDelay: cfg.RetryInitialDelay,
+			MaxDelay:     cfg.RetryMaxDelay,
+		},
 	}
 
 	workerPool, err := worker.NewPool(poolCfg, queue, exec, logger)
@@ -184,12 +198,12 @@ func buildWorkerPool(cfg config.GRPCConfig, queue worker.LeaseQueue, logger *slo
 	return workerPool, nil
 }
 
-func buildReaper(cfg config.GRPCConfig, queue worker.ExpiredTaskRequeuer, logger *slog.Logger) (reaperRunner, error) {
+func buildReaper(cfg config.GRPCConfig, queue worker.ExpiredTaskRecoverer, logger *slog.Logger) (reaperRunner, error) {
 	switch cfg.Executor {
 	case config.ExecutorDisabled:
 		return nil, nil
 	case config.ExecutorDemo:
-		reaper, err := worker.NewReaper(queue, cfg.ReaperInterval, logger)
+		reaper, err := worker.NewReaper(queue, cfg.ReaperInterval, cfg.MaxAttempts, logger)
 		if err != nil {
 			return nil, err
 		}

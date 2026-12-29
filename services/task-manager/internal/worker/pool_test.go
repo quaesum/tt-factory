@@ -23,6 +23,18 @@ func testPoolConfig() PoolConfig {
 		StablePeriod:        time.Minute,
 		LeaseDuration:       30 * time.Second,
 		HeartbeatInterval:   10 * time.Second,
+		RetryPolicy: RetryPolicy{
+			MaxAttempts:  3,
+			InitialDelay: 2 * time.Second,
+			MaxDelay:     time.Minute,
+		},
+	}
+}
+
+func TestPoolConfigWorkerRetryPolicy(t *testing.T) {
+	cfg := testPoolConfig()
+	if got := cfg.workerConfig().RetryPolicy; got != cfg.RetryPolicy {
+		t.Fatalf("worker retry policy = %+v, want %+v", got, cfg.RetryPolicy)
 	}
 }
 
@@ -46,6 +58,9 @@ func TestNewPoolInvalidConfig(t *testing.T) {
 		{"initial delay", func(c *PoolConfig) { c.InitialRestartDelay = 0 }},
 		{"stable period", func(c *PoolConfig) { c.StablePeriod = 0 }},
 		{"maximum delay", func(c *PoolConfig) { c.MaxRestartDelay = c.InitialRestartDelay - 1 }},
+		{"retry attempts", func(c *PoolConfig) { c.RetryPolicy.MaxAttempts = 0 }},
+		{"initial retry delay", func(c *PoolConfig) { c.RetryPolicy.InitialDelay = time.Nanosecond }},
+		{"maximum retry delay", func(c *PoolConfig) { c.RetryPolicy.MaxDelay = c.RetryPolicy.InitialDelay - 1 }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := testPoolConfig()
@@ -132,6 +147,8 @@ func TestPoolRestartBackoff(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cfg := testPoolConfig()
 				cfg.StablePeriod = tt.stable
+				cfg.LeaseDuration = 3 * time.Minute
+				cfg.HeartbeatInterval = 90 * time.Second
 				intake, stop := context.WithCancel(t.Context())
 				defer stop()
 				var delays []time.Duration
@@ -205,7 +222,7 @@ type poolQueue struct {
 	failFirst         bool
 }
 
-func (q *poolQueue) ClaimWithLease(context.Context, time.Duration) (task.ClaimedTask, error) {
+func (q *poolQueue) ClaimWithLease(context.Context, time.Duration, int32) (task.ClaimedTask, error) {
 	id := "other"
 	if q.claims.Add(1) == 1 {
 		id = "first"
@@ -226,6 +243,15 @@ func (q *poolQueue) CompleteWithLease(_ context.Context, id, token string) error
 	}
 	q.completed.Add(1)
 	return nil
+}
+
+func (*poolQueue) RecordSuccessWithLease(context.Context, string, string) error { return nil }
+func (*poolQueue) ConfirmCancelWithLease(context.Context, string, string) error {
+	panic("unexpected cancellation")
+}
+
+func (*poolQueue) RetryWithLease(context.Context, string, string, time.Duration) error {
+	panic("unexpected RetryWithLease call")
 }
 
 func (q *poolQueue) FailWithLease(context.Context, string, string) error {

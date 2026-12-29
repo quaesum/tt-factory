@@ -11,20 +11,27 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/quaesum/tt-factory/services/task-manager/internal/task"
 )
 
-type requeueFunc func(context.Context) (int64, error)
+type recoverFunc func(context.Context, int32) (task.RecoveryResult, error)
 
-func (f requeueFunc) RequeueExpired(ctx context.Context) (int64, error) {
-	return f(ctx)
+func (f recoverFunc) RecoverExpired(ctx context.Context, limit int32) (task.RecoveryResult, error) {
+	return f(ctx, limit)
 }
 
 func TestNewReaper(t *testing.T) {
-	q := requeueFunc(func(context.Context) (int64, error) { return 0, nil })
+	q := recoverFunc(func(context.Context, int32) (task.RecoveryResult, error) { return task.RecoveryResult{}, nil })
 	log := slog.New(slog.DiscardHandler)
+	for _, limit := range []int32{0, -1} {
+		if r, err := NewReaper(q, time.Second, limit, log); r != nil || err == nil {
+			t.Errorf("accepted max attempts %d", limit)
+		}
+	}
 	for _, tt := range []struct {
 		name     string
-		queue    ExpiredTaskRequeuer
+		queue    ExpiredTaskRecoverer
 		interval time.Duration
 		logger   *slog.Logger
 	}{
@@ -34,7 +41,7 @@ func TestNewReaper(t *testing.T) {
 		{"nil logger", q, time.Second, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if r, err := NewReaper(tt.queue, tt.interval, tt.logger); r != nil || err == nil {
+			if r, err := NewReaper(tt.queue, tt.interval, 3, tt.logger); r != nil || err == nil {
 				t.Fatalf("NewReaper() = %v, %v; want nil, error", r, err)
 			}
 		})
@@ -73,25 +80,28 @@ func TestReaperRun(t *testing.T) {
 				defer cancel()
 				start := time.Now()
 				var starts []time.Duration
-				queue := requeueFunc(func(ctx context.Context) (int64, error) {
+				queue := recoverFunc(func(ctx context.Context, limit int32) (task.RecoveryResult, error) {
+					if limit != 7 {
+						t.Fatalf("max attempts = %d, want 7", limit)
+					}
 					starts = append(starts, time.Since(start))
 					if tt.block {
 						<-ctx.Done()
-						return 0, fmt.Errorf("query: %w", ctx.Err())
+						return task.RecoveryResult{}, fmt.Errorf("query: %w", ctx.Err())
 					}
 					switch len(starts) {
 					case 1:
 						if tt.slow {
 							time.Sleep(25 * sec)
 						}
-						return 0, tt.firstErr
+						return task.RecoveryResult{}, tt.firstErr
 					case 2:
-						return 4, nil
+						return task.RecoveryResult{Requeued: 4, Failed: 2}, nil
 					}
-					return 0, nil
+					return task.RecoveryResult{}, nil
 				})
 				var logs bytes.Buffer
-				r, err := NewReaper(queue, 10*sec, slog.New(slog.NewTextHandler(&logs, nil)))
+				r, err := NewReaper(queue, 10*sec, 7, slog.New(slog.NewTextHandler(&logs, nil)))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -113,7 +123,7 @@ func TestReaperRun(t *testing.T) {
 				if len(tt.wantStarts) >= 2 {
 					wantCounts = 1
 				}
-				if strings.Count(out, "level=ERROR") != wantErrors || strings.Count(out, "count=4") != wantCounts ||
+				if strings.Count(out, "level=ERROR") != wantErrors || strings.Count(out, "requeued=4 failed=2") != wantCounts ||
 					strings.Count(out, "level=INFO") != 2+wantCounts || strings.Count(out, "component=reaper") != 2+wantCounts+wantErrors ||
 					!strings.Contains(out, "reaper started") || !strings.Contains(out, "reaper stopped") {
 					t.Errorf("unexpected logs:\n%s", out)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"math/rand/v2"
+	"reflect"
 	"sync"
 	"time"
 
@@ -19,6 +20,7 @@ type PoolConfig struct {
 	StablePeriod        time.Duration
 	LeaseDuration       time.Duration
 	HeartbeatInterval   time.Duration
+	RetryPolicy         RetryPolicy
 }
 
 type Pool struct {
@@ -49,7 +51,6 @@ func NewPool(config PoolConfig, queue LeaseQueue, executor Executor, logger *slo
 		executor: executor,
 		logger:   logger.With("component", "worker_pool"),
 	}, nil
-
 }
 
 func (c PoolConfig) Validate() error {
@@ -57,7 +58,7 @@ func (c PoolConfig) Validate() error {
 		mustBePositive("worker count", c.WorkerCount),
 		mustBePositive("initial restart delay", c.InitialRestartDelay),
 		mustBePositive("stable period", c.StablePeriod),
-		validateRestartDelays(c.InitialRestartDelay, c.MaxRestartDelay),
+		validateDelays(c.InitialRestartDelay, c.MaxRestartDelay),
 		c.workerConfig().Validate(),
 	)
 }
@@ -165,7 +166,7 @@ func jitter(delay time.Duration) time.Duration {
 	return half + rand.N(delay-half)
 }
 
-func mustBePositive[V int | time.Duration](variable string, value V) error {
+func mustBePositive[V int | int32 | time.Duration](variable string, value V) error {
 	if value <= 0 {
 		return errors.New(variable + " must be positive")
 	}
@@ -176,26 +177,23 @@ func mustNotBeNil(variable string, value any) error {
 	if value == nil {
 		return errors.New(variable + " must not be nil")
 	}
+	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan:
+		if v.IsNil() {
+			return errors.New(variable + " must not be nil")
+		}
+	}
 	return nil
 }
 
-func validateRestartDelays(initial, maximum time.Duration) error {
+func validateDelays(initial, maximum time.Duration) error {
 	if maximum < initial {
 		return errors.New(
-			"max restart delay must be at least initial restart delay",
+			"max delay must be at least initial delay",
 		)
 	}
 
-	return nil
-}
-
-func validateHeartbeatInterval(heartbeat, lease time.Duration) error {
-	if lease < time.Microsecond {
-		return task.ErrLeaseDuration
-	}
-	if heartbeat >= lease {
-		return errors.New("heartbeat interval must be less than lease duration")
-	}
 	return nil
 }
 
@@ -204,5 +202,6 @@ func (c PoolConfig) workerConfig() WorkerConfig {
 		PollInterval:      c.PollInterval,
 		LeaseDuration:     c.LeaseDuration,
 		HeartbeatInterval: c.HeartbeatInterval,
+		RetryPolicy:       c.RetryPolicy,
 	}
 }
