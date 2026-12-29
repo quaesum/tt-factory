@@ -27,8 +27,10 @@ type CreateTaskRequest struct {
 	WorkflowId string                 `protobuf:"bytes,1,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
 	// Required: reuse this key when retrying the same creation request.
 	IdempotencyKey string `protobuf:"bytes,2,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Optional immutable version of the project used for this render.
+	ProjectRevision string `protobuf:"bytes,3,opt,name=project_revision,json=projectRevision,proto3" json:"project_revision,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *CreateTaskRequest) Reset() {
@@ -75,6 +77,261 @@ func (x *CreateTaskRequest) GetIdempotencyKey() string {
 	return ""
 }
 
+func (x *CreateTaskRequest) GetProjectRevision() string {
+	if x != nil {
+		return x.ProjectRevision
+	}
+	return ""
+}
+
+type CancelTaskRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelTaskRequest) Reset() {
+	*x = CancelTaskRequest{}
+	mi := &file_task_client_v1_tasks_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelTaskRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelTaskRequest) ProtoMessage() {}
+
+func (x *CancelTaskRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_task_client_v1_tasks_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelTaskRequest.ProtoReflect.Descriptor instead.
+func (*CancelTaskRequest) Descriptor() ([]byte, []int) {
+	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *CancelTaskRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+type TaskHistoryRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	PageSize      int32                  `protobuf:"varint,2,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	AfterEventId  int64                  `protobuf:"varint,3,opt,name=after_event_id,json=afterEventId,proto3" json:"after_event_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TaskHistoryRequest) Reset() {
+	*x = TaskHistoryRequest{}
+	mi := &file_task_client_v1_tasks_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TaskHistoryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TaskHistoryRequest) ProtoMessage() {}
+
+func (x *TaskHistoryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_task_client_v1_tasks_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TaskHistoryRequest.ProtoReflect.Descriptor instead.
+func (*TaskHistoryRequest) Descriptor() ([]byte, []int) {
+	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *TaskHistoryRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *TaskHistoryRequest) GetPageSize() int32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *TaskHistoryRequest) GetAfterEventId() int64 {
+	if x != nil {
+		return x.AfterEventId
+	}
+	return 0
+}
+
+type TaskEvent struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	EventId        int64                  `protobuf:"varint,1,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
+	OccurredAt     *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=occurred_at,json=occurredAt,proto3" json:"occurred_at,omitempty"`
+	Attempt        int32                  `protobuf:"varint,3,opt,name=attempt,proto3" json:"attempt,omitempty"`
+	PreviousStatus string                 `protobuf:"bytes,4,opt,name=previous_status,json=previousStatus,proto3" json:"previous_status,omitempty"`
+	Status         string                 `protobuf:"bytes,5,opt,name=status,proto3" json:"status,omitempty"`
+	Reason         string                 `protobuf:"bytes,6,opt,name=reason,proto3" json:"reason,omitempty"`
+	AvailableAt    *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=available_at,json=availableAt,proto3" json:"available_at,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *TaskEvent) Reset() {
+	*x = TaskEvent{}
+	mi := &file_task_client_v1_tasks_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TaskEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TaskEvent) ProtoMessage() {}
+
+func (x *TaskEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_task_client_v1_tasks_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TaskEvent.ProtoReflect.Descriptor instead.
+func (*TaskEvent) Descriptor() ([]byte, []int) {
+	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *TaskEvent) GetEventId() int64 {
+	if x != nil {
+		return x.EventId
+	}
+	return 0
+}
+
+func (x *TaskEvent) GetOccurredAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.OccurredAt
+	}
+	return nil
+}
+
+func (x *TaskEvent) GetAttempt() int32 {
+	if x != nil {
+		return x.Attempt
+	}
+	return 0
+}
+
+func (x *TaskEvent) GetPreviousStatus() string {
+	if x != nil {
+		return x.PreviousStatus
+	}
+	return ""
+}
+
+func (x *TaskEvent) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *TaskEvent) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *TaskEvent) GetAvailableAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.AvailableAt
+	}
+	return nil
+}
+
+type TaskHistoryResponse struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Events           []*TaskEvent           `protobuf:"bytes,1,rep,name=events,proto3" json:"events,omitempty"`
+	NextAfterEventId int64                  `protobuf:"varint,2,opt,name=next_after_event_id,json=nextAfterEventId,proto3" json:"next_after_event_id,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *TaskHistoryResponse) Reset() {
+	*x = TaskHistoryResponse{}
+	mi := &file_task_client_v1_tasks_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TaskHistoryResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TaskHistoryResponse) ProtoMessage() {}
+
+func (x *TaskHistoryResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_task_client_v1_tasks_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TaskHistoryResponse.ProtoReflect.Descriptor instead.
+func (*TaskHistoryResponse) Descriptor() ([]byte, []int) {
+	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *TaskHistoryResponse) GetEvents() []*TaskEvent {
+	if x != nil {
+		return x.Events
+	}
+	return nil
+}
+
+func (x *TaskHistoryResponse) GetNextAfterEventId() int64 {
+	if x != nil {
+		return x.NextAfterEventId
+	}
+	return 0
+}
+
 type GetTaskRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -84,7 +341,7 @@ type GetTaskRequest struct {
 
 func (x *GetTaskRequest) Reset() {
 	*x = GetTaskRequest{}
-	mi := &file_task_client_v1_tasks_proto_msgTypes[1]
+	mi := &file_task_client_v1_tasks_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -96,7 +353,7 @@ func (x *GetTaskRequest) String() string {
 func (*GetTaskRequest) ProtoMessage() {}
 
 func (x *GetTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_task_client_v1_tasks_proto_msgTypes[1]
+	mi := &file_task_client_v1_tasks_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -109,7 +366,7 @@ func (x *GetTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTaskRequest.ProtoReflect.Descriptor instead.
 func (*GetTaskRequest) Descriptor() ([]byte, []int) {
-	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{1}
+	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *GetTaskRequest) GetId() string {
@@ -120,15 +377,18 @@ func (x *GetTaskRequest) GetId() string {
 }
 
 type WorkflowRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	WorkflowId    string                 `protobuf:"bytes,1,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	WorkflowId string                 `protobuf:"bytes,1,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
+	// ListTasks only. Omit for a single response of at most 100 tasks.
+	PageSize      int32  `protobuf:"varint,2,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	AfterId       string `protobuf:"bytes,3,opt,name=after_id,json=afterId,proto3" json:"after_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WorkflowRequest) Reset() {
 	*x = WorkflowRequest{}
-	mi := &file_task_client_v1_tasks_proto_msgTypes[2]
+	mi := &file_task_client_v1_tasks_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -140,7 +400,7 @@ func (x *WorkflowRequest) String() string {
 func (*WorkflowRequest) ProtoMessage() {}
 
 func (x *WorkflowRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_task_client_v1_tasks_proto_msgTypes[2]
+	mi := &file_task_client_v1_tasks_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -153,7 +413,7 @@ func (x *WorkflowRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkflowRequest.ProtoReflect.Descriptor instead.
 func (*WorkflowRequest) Descriptor() ([]byte, []int) {
-	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{2}
+	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *WorkflowRequest) GetWorkflowId() string {
@@ -163,20 +423,36 @@ func (x *WorkflowRequest) GetWorkflowId() string {
 	return ""
 }
 
+func (x *WorkflowRequest) GetPageSize() int32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *WorkflowRequest) GetAfterId() string {
+	if x != nil {
+		return x.AfterId
+	}
+	return ""
+}
+
 type Task struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	WorkflowId    string                 `protobuf:"bytes,2,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
-	Type          string                 `protobuf:"bytes,3,opt,name=type,proto3" json:"type,omitempty"`
-	Status        string                 `protobuf:"bytes,4,opt,name=status,proto3" json:"status,omitempty"`
-	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Id                 string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	WorkflowId         string                 `protobuf:"bytes,2,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
+	Type               string                 `protobuf:"bytes,3,opt,name=type,proto3" json:"type,omitempty"`
+	Status             string                 `protobuf:"bytes,4,opt,name=status,proto3" json:"status,omitempty"`
+	CreatedAt          *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	ProjectRevision    string                 `protobuf:"bytes,6,opt,name=project_revision,json=projectRevision,proto3" json:"project_revision,omitempty"`
+	RequestFingerprint string                 `protobuf:"bytes,7,opt,name=request_fingerprint,json=requestFingerprint,proto3" json:"request_fingerprint,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *Task) Reset() {
 	*x = Task{}
-	mi := &file_task_client_v1_tasks_proto_msgTypes[3]
+	mi := &file_task_client_v1_tasks_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -188,7 +464,7 @@ func (x *Task) String() string {
 func (*Task) ProtoMessage() {}
 
 func (x *Task) ProtoReflect() protoreflect.Message {
-	mi := &file_task_client_v1_tasks_proto_msgTypes[3]
+	mi := &file_task_client_v1_tasks_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -201,7 +477,7 @@ func (x *Task) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Task.ProtoReflect.Descriptor instead.
 func (*Task) Descriptor() ([]byte, []int) {
-	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{3}
+	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *Task) GetId() string {
@@ -239,16 +515,31 @@ func (x *Task) GetCreatedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *Task) GetProjectRevision() string {
+	if x != nil {
+		return x.ProjectRevision
+	}
+	return ""
+}
+
+func (x *Task) GetRequestFingerprint() string {
+	if x != nil {
+		return x.RequestFingerprint
+	}
+	return ""
+}
+
 type ListTasksResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Tasks         []*Task                `protobuf:"bytes,1,rep,name=tasks,proto3" json:"tasks,omitempty"`
+	NextAfterId   string                 `protobuf:"bytes,2,opt,name=next_after_id,json=nextAfterId,proto3" json:"next_after_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ListTasksResponse) Reset() {
 	*x = ListTasksResponse{}
-	mi := &file_task_client_v1_tasks_proto_msgTypes[4]
+	mi := &file_task_client_v1_tasks_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -260,7 +551,7 @@ func (x *ListTasksResponse) String() string {
 func (*ListTasksResponse) ProtoMessage() {}
 
 func (x *ListTasksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_task_client_v1_tasks_proto_msgTypes[4]
+	mi := &file_task_client_v1_tasks_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -273,7 +564,7 @@ func (x *ListTasksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTasksResponse.ProtoReflect.Descriptor instead.
 func (*ListTasksResponse) Descriptor() ([]byte, []int) {
-	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{4}
+	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ListTasksResponse) GetTasks() []*Task {
@@ -281,6 +572,13 @@ func (x *ListTasksResponse) GetTasks() []*Task {
 		return x.Tasks
 	}
 	return nil
+}
+
+func (x *ListTasksResponse) GetNextAfterId() string {
+	if x != nil {
+		return x.NextAfterId
+	}
+	return ""
 }
 
 type CountTasksResponse struct {
@@ -292,7 +590,7 @@ type CountTasksResponse struct {
 
 func (x *CountTasksResponse) Reset() {
 	*x = CountTasksResponse{}
-	mi := &file_task_client_v1_tasks_proto_msgTypes[5]
+	mi := &file_task_client_v1_tasks_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -304,7 +602,7 @@ func (x *CountTasksResponse) String() string {
 func (*CountTasksResponse) ProtoMessage() {}
 
 func (x *CountTasksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_task_client_v1_tasks_proto_msgTypes[5]
+	mi := &file_task_client_v1_tasks_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -317,7 +615,7 @@ func (x *CountTasksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CountTasksResponse.ProtoReflect.Descriptor instead.
 func (*CountTasksResponse) Descriptor() ([]byte, []int) {
-	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{5}
+	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *CountTasksResponse) GetCount() int64 {
@@ -335,7 +633,7 @@ type HealthCheckRequest struct {
 
 func (x *HealthCheckRequest) Reset() {
 	*x = HealthCheckRequest{}
-	mi := &file_task_client_v1_tasks_proto_msgTypes[6]
+	mi := &file_task_client_v1_tasks_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -347,7 +645,7 @@ func (x *HealthCheckRequest) String() string {
 func (*HealthCheckRequest) ProtoMessage() {}
 
 func (x *HealthCheckRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_task_client_v1_tasks_proto_msgTypes[6]
+	mi := &file_task_client_v1_tasks_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -360,7 +658,7 @@ func (x *HealthCheckRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthCheckRequest.ProtoReflect.Descriptor instead.
 func (*HealthCheckRequest) Descriptor() ([]byte, []int) {
-	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{6}
+	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{10}
 }
 
 type HealthCheckResponse struct {
@@ -373,7 +671,7 @@ type HealthCheckResponse struct {
 
 func (x *HealthCheckResponse) Reset() {
 	*x = HealthCheckResponse{}
-	mi := &file_task_client_v1_tasks_proto_msgTypes[7]
+	mi := &file_task_client_v1_tasks_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -385,7 +683,7 @@ func (x *HealthCheckResponse) String() string {
 func (*HealthCheckResponse) ProtoMessage() {}
 
 func (x *HealthCheckResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_task_client_v1_tasks_proto_msgTypes[7]
+	mi := &file_task_client_v1_tasks_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -398,7 +696,7 @@ func (x *HealthCheckResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthCheckResponse.ProtoReflect.Descriptor instead.
 func (*HealthCheckResponse) Descriptor() ([]byte, []int) {
-	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{7}
+	return file_task_client_v1_tasks_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *HealthCheckResponse) GetStatus() string {
@@ -419,16 +717,37 @@ var File_task_client_v1_tasks_proto protoreflect.FileDescriptor
 
 const file_task_client_v1_tasks_proto_rawDesc = "" +
 	"\n" +
-	"\x1atask_client/v1/tasks.proto\x12\atask.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"]\n" +
+	"\x1atask_client/v1/tasks.proto\x12\atask.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x88\x01\n" +
 	"\x11CreateTaskRequest\x12\x1f\n" +
 	"\vworkflow_id\x18\x01 \x01(\tR\n" +
 	"workflowId\x12'\n" +
-	"\x0fidempotency_key\x18\x02 \x01(\tR\x0eidempotencyKey\" \n" +
+	"\x0fidempotency_key\x18\x02 \x01(\tR\x0eidempotencyKey\x12)\n" +
+	"\x10project_revision\x18\x03 \x01(\tR\x0fprojectRevision\"#\n" +
+	"\x11CancelTaskRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\"g\n" +
+	"\x12TaskHistoryRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1b\n" +
+	"\tpage_size\x18\x02 \x01(\x05R\bpageSize\x12$\n" +
+	"\x0eafter_event_id\x18\x03 \x01(\x03R\fafterEventId\"\x95\x02\n" +
+	"\tTaskEvent\x12\x19\n" +
+	"\bevent_id\x18\x01 \x01(\x03R\aeventId\x12;\n" +
+	"\voccurred_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"occurredAt\x12\x18\n" +
+	"\aattempt\x18\x03 \x01(\x05R\aattempt\x12'\n" +
+	"\x0fprevious_status\x18\x04 \x01(\tR\x0epreviousStatus\x12\x16\n" +
+	"\x06status\x18\x05 \x01(\tR\x06status\x12\x16\n" +
+	"\x06reason\x18\x06 \x01(\tR\x06reason\x12=\n" +
+	"\favailable_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\vavailableAt\"p\n" +
+	"\x13TaskHistoryResponse\x12*\n" +
+	"\x06events\x18\x01 \x03(\v2\x12.task.v1.TaskEventR\x06events\x12-\n" +
+	"\x13next_after_event_id\x18\x02 \x01(\x03R\x10nextAfterEventId\" \n" +
 	"\x0eGetTaskRequest\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\"2\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\"j\n" +
 	"\x0fWorkflowRequest\x12\x1f\n" +
 	"\vworkflow_id\x18\x01 \x01(\tR\n" +
-	"workflowId\"\x9e\x01\n" +
+	"workflowId\x12\x1b\n" +
+	"\tpage_size\x18\x02 \x01(\x05R\bpageSize\x12\x19\n" +
+	"\bafter_id\x18\x03 \x01(\tR\aafterId\"\xfa\x01\n" +
 	"\x04Task\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1f\n" +
 	"\vworkflow_id\x18\x02 \x01(\tR\n" +
@@ -436,19 +755,25 @@ const file_task_client_v1_tasks_proto_rawDesc = "" +
 	"\x04type\x18\x03 \x01(\tR\x04type\x12\x16\n" +
 	"\x06status\x18\x04 \x01(\tR\x06status\x129\n" +
 	"\n" +
-	"created_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"8\n" +
+	"created_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x12)\n" +
+	"\x10project_revision\x18\x06 \x01(\tR\x0fprojectRevision\x12/\n" +
+	"\x13request_fingerprint\x18\a \x01(\tR\x12requestFingerprint\"\\\n" +
 	"\x11ListTasksResponse\x12#\n" +
-	"\x05tasks\x18\x01 \x03(\v2\r.task.v1.TaskR\x05tasks\"*\n" +
+	"\x05tasks\x18\x01 \x03(\v2\r.task.v1.TaskR\x05tasks\x12\"\n" +
+	"\rnext_after_id\x18\x02 \x01(\tR\vnextAfterId\"*\n" +
 	"\x12CountTasksResponse\x12\x14\n" +
 	"\x05count\x18\x01 \x01(\x03R\x05count\"\x14\n" +
 	"\x12HealthCheckRequest\"G\n" +
 	"\x13HealthCheckResponse\x12\x16\n" +
 	"\x06status\x18\x01 \x01(\tR\x06status\x12\x18\n" +
-	"\aversion\x18\x02 \x01(\tR\aversion2\xcb\x02\n" +
+	"\aversion\x18\x02 \x01(\tR\aversion2\xd2\x03\n" +
 	"\vTaskService\x127\n" +
 	"\n" +
 	"CreateTask\x12\x1a.task.v1.CreateTaskRequest\x1a\r.task.v1.Task\x121\n" +
-	"\aGetTask\x12\x17.task.v1.GetTaskRequest\x1a\r.task.v1.Task\x12A\n" +
+	"\aGetTask\x12\x17.task.v1.GetTaskRequest\x1a\r.task.v1.Task\x127\n" +
+	"\n" +
+	"CancelTask\x12\x1a.task.v1.CancelTaskRequest\x1a\r.task.v1.Task\x12L\n" +
+	"\x0fListTaskHistory\x12\x1b.task.v1.TaskHistoryRequest\x1a\x1c.task.v1.TaskHistoryResponse\x12A\n" +
 	"\tListTasks\x12\x18.task.v1.WorkflowRequest\x1a\x1a.task.v1.ListTasksResponse\x12C\n" +
 	"\n" +
 	"CountTasks\x12\x18.task.v1.WorkflowRequest\x1a\x1b.task.v1.CountTasksResponse\x12H\n" +
@@ -466,36 +791,47 @@ func file_task_client_v1_tasks_proto_rawDescGZIP() []byte {
 	return file_task_client_v1_tasks_proto_rawDescData
 }
 
-var file_task_client_v1_tasks_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_task_client_v1_tasks_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_task_client_v1_tasks_proto_goTypes = []any{
 	(*CreateTaskRequest)(nil),     // 0: task.v1.CreateTaskRequest
-	(*GetTaskRequest)(nil),        // 1: task.v1.GetTaskRequest
-	(*WorkflowRequest)(nil),       // 2: task.v1.WorkflowRequest
-	(*Task)(nil),                  // 3: task.v1.Task
-	(*ListTasksResponse)(nil),     // 4: task.v1.ListTasksResponse
-	(*CountTasksResponse)(nil),    // 5: task.v1.CountTasksResponse
-	(*HealthCheckRequest)(nil),    // 6: task.v1.HealthCheckRequest
-	(*HealthCheckResponse)(nil),   // 7: task.v1.HealthCheckResponse
-	(*timestamppb.Timestamp)(nil), // 8: google.protobuf.Timestamp
+	(*CancelTaskRequest)(nil),     // 1: task.v1.CancelTaskRequest
+	(*TaskHistoryRequest)(nil),    // 2: task.v1.TaskHistoryRequest
+	(*TaskEvent)(nil),             // 3: task.v1.TaskEvent
+	(*TaskHistoryResponse)(nil),   // 4: task.v1.TaskHistoryResponse
+	(*GetTaskRequest)(nil),        // 5: task.v1.GetTaskRequest
+	(*WorkflowRequest)(nil),       // 6: task.v1.WorkflowRequest
+	(*Task)(nil),                  // 7: task.v1.Task
+	(*ListTasksResponse)(nil),     // 8: task.v1.ListTasksResponse
+	(*CountTasksResponse)(nil),    // 9: task.v1.CountTasksResponse
+	(*HealthCheckRequest)(nil),    // 10: task.v1.HealthCheckRequest
+	(*HealthCheckResponse)(nil),   // 11: task.v1.HealthCheckResponse
+	(*timestamppb.Timestamp)(nil), // 12: google.protobuf.Timestamp
 }
 var file_task_client_v1_tasks_proto_depIdxs = []int32{
-	8, // 0: task.v1.Task.created_at:type_name -> google.protobuf.Timestamp
-	3, // 1: task.v1.ListTasksResponse.tasks:type_name -> task.v1.Task
-	0, // 2: task.v1.TaskService.CreateTask:input_type -> task.v1.CreateTaskRequest
-	1, // 3: task.v1.TaskService.GetTask:input_type -> task.v1.GetTaskRequest
-	2, // 4: task.v1.TaskService.ListTasks:input_type -> task.v1.WorkflowRequest
-	2, // 5: task.v1.TaskService.CountTasks:input_type -> task.v1.WorkflowRequest
-	6, // 6: task.v1.TaskService.HealthCheck:input_type -> task.v1.HealthCheckRequest
-	3, // 7: task.v1.TaskService.CreateTask:output_type -> task.v1.Task
-	3, // 8: task.v1.TaskService.GetTask:output_type -> task.v1.Task
-	4, // 9: task.v1.TaskService.ListTasks:output_type -> task.v1.ListTasksResponse
-	5, // 10: task.v1.TaskService.CountTasks:output_type -> task.v1.CountTasksResponse
-	7, // 11: task.v1.TaskService.HealthCheck:output_type -> task.v1.HealthCheckResponse
-	7, // [7:12] is the sub-list for method output_type
-	2, // [2:7] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	12, // 0: task.v1.TaskEvent.occurred_at:type_name -> google.protobuf.Timestamp
+	12, // 1: task.v1.TaskEvent.available_at:type_name -> google.protobuf.Timestamp
+	3,  // 2: task.v1.TaskHistoryResponse.events:type_name -> task.v1.TaskEvent
+	12, // 3: task.v1.Task.created_at:type_name -> google.protobuf.Timestamp
+	7,  // 4: task.v1.ListTasksResponse.tasks:type_name -> task.v1.Task
+	0,  // 5: task.v1.TaskService.CreateTask:input_type -> task.v1.CreateTaskRequest
+	5,  // 6: task.v1.TaskService.GetTask:input_type -> task.v1.GetTaskRequest
+	1,  // 7: task.v1.TaskService.CancelTask:input_type -> task.v1.CancelTaskRequest
+	2,  // 8: task.v1.TaskService.ListTaskHistory:input_type -> task.v1.TaskHistoryRequest
+	6,  // 9: task.v1.TaskService.ListTasks:input_type -> task.v1.WorkflowRequest
+	6,  // 10: task.v1.TaskService.CountTasks:input_type -> task.v1.WorkflowRequest
+	10, // 11: task.v1.TaskService.HealthCheck:input_type -> task.v1.HealthCheckRequest
+	7,  // 12: task.v1.TaskService.CreateTask:output_type -> task.v1.Task
+	7,  // 13: task.v1.TaskService.GetTask:output_type -> task.v1.Task
+	7,  // 14: task.v1.TaskService.CancelTask:output_type -> task.v1.Task
+	4,  // 15: task.v1.TaskService.ListTaskHistory:output_type -> task.v1.TaskHistoryResponse
+	8,  // 16: task.v1.TaskService.ListTasks:output_type -> task.v1.ListTasksResponse
+	9,  // 17: task.v1.TaskService.CountTasks:output_type -> task.v1.CountTasksResponse
+	11, // 18: task.v1.TaskService.HealthCheck:output_type -> task.v1.HealthCheckResponse
+	12, // [12:19] is the sub-list for method output_type
+	5,  // [5:12] is the sub-list for method input_type
+	5,  // [5:5] is the sub-list for extension type_name
+	5,  // [5:5] is the sub-list for extension extendee
+	0,  // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_task_client_v1_tasks_proto_init() }
@@ -509,7 +845,7 @@ func file_task_client_v1_tasks_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_task_client_v1_tasks_proto_rawDesc), len(file_task_client_v1_tasks_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   8,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

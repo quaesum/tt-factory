@@ -44,6 +44,16 @@ class TaskServiceStub(object):
                 request_serializer=task__client_dot_v1_dot_tasks__pb2.GetTaskRequest.SerializeToString,
                 response_deserializer=task__client_dot_v1_dot_tasks__pb2.Task.FromString,
                 _registered_method=True)
+        self.CancelTask = channel.unary_unary(
+                '/task.v1.TaskService/CancelTask',
+                request_serializer=task__client_dot_v1_dot_tasks__pb2.CancelTaskRequest.SerializeToString,
+                response_deserializer=task__client_dot_v1_dot_tasks__pb2.Task.FromString,
+                _registered_method=True)
+        self.ListTaskHistory = channel.unary_unary(
+                '/task.v1.TaskService/ListTaskHistory',
+                request_serializer=task__client_dot_v1_dot_tasks__pb2.TaskHistoryRequest.SerializeToString,
+                response_deserializer=task__client_dot_v1_dot_tasks__pb2.TaskHistoryResponse.FromString,
+                _registered_method=True)
         self.ListTasks = channel.unary_unary(
                 '/task.v1.TaskService/ListTasks',
                 request_serializer=task__client_dot_v1_dot_tasks__pb2.WorkflowRequest.SerializeToString,
@@ -71,6 +81,18 @@ class TaskServiceServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def GetTask(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CancelTask(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListTaskHistory(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -106,6 +128,16 @@ def add_TaskServiceServicer_to_server(servicer, server):
                     servicer.GetTask,
                     request_deserializer=task__client_dot_v1_dot_tasks__pb2.GetTaskRequest.FromString,
                     response_serializer=task__client_dot_v1_dot_tasks__pb2.Task.SerializeToString,
+            ),
+            'CancelTask': grpc.unary_unary_rpc_method_handler(
+                    servicer.CancelTask,
+                    request_deserializer=task__client_dot_v1_dot_tasks__pb2.CancelTaskRequest.FromString,
+                    response_serializer=task__client_dot_v1_dot_tasks__pb2.Task.SerializeToString,
+            ),
+            'ListTaskHistory': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListTaskHistory,
+                    request_deserializer=task__client_dot_v1_dot_tasks__pb2.TaskHistoryRequest.FromString,
+                    response_serializer=task__client_dot_v1_dot_tasks__pb2.TaskHistoryResponse.SerializeToString,
             ),
             'ListTasks': grpc.unary_unary_rpc_method_handler(
                     servicer.ListTasks,
@@ -177,6 +209,60 @@ class TaskService(object):
             '/task.v1.TaskService/GetTask',
             task__client_dot_v1_dot_tasks__pb2.GetTaskRequest.SerializeToString,
             task__client_dot_v1_dot_tasks__pb2.Task.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CancelTask(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/task.v1.TaskService/CancelTask',
+            task__client_dot_v1_dot_tasks__pb2.CancelTaskRequest.SerializeToString,
+            task__client_dot_v1_dot_tasks__pb2.Task.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListTaskHistory(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/task.v1.TaskService/ListTaskHistory',
+            task__client_dot_v1_dot_tasks__pb2.TaskHistoryRequest.SerializeToString,
+            task__client_dot_v1_dot_tasks__pb2.TaskHistoryResponse.FromString,
             options,
             channel_credentials,
             insecure,

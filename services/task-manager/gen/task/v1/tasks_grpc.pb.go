@@ -19,11 +19,13 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	TaskService_CreateTask_FullMethodName  = "/task.v1.TaskService/CreateTask"
-	TaskService_GetTask_FullMethodName     = "/task.v1.TaskService/GetTask"
-	TaskService_ListTasks_FullMethodName   = "/task.v1.TaskService/ListTasks"
-	TaskService_CountTasks_FullMethodName  = "/task.v1.TaskService/CountTasks"
-	TaskService_HealthCheck_FullMethodName = "/task.v1.TaskService/HealthCheck"
+	TaskService_CreateTask_FullMethodName      = "/task.v1.TaskService/CreateTask"
+	TaskService_GetTask_FullMethodName         = "/task.v1.TaskService/GetTask"
+	TaskService_CancelTask_FullMethodName      = "/task.v1.TaskService/CancelTask"
+	TaskService_ListTaskHistory_FullMethodName = "/task.v1.TaskService/ListTaskHistory"
+	TaskService_ListTasks_FullMethodName       = "/task.v1.TaskService/ListTasks"
+	TaskService_CountTasks_FullMethodName      = "/task.v1.TaskService/CountTasks"
+	TaskService_HealthCheck_FullMethodName     = "/task.v1.TaskService/HealthCheck"
 )
 
 // TaskServiceClient is the client API for TaskService service.
@@ -32,6 +34,8 @@ const (
 type TaskServiceClient interface {
 	CreateTask(ctx context.Context, in *CreateTaskRequest, opts ...grpc.CallOption) (*Task, error)
 	GetTask(ctx context.Context, in *GetTaskRequest, opts ...grpc.CallOption) (*Task, error)
+	CancelTask(ctx context.Context, in *CancelTaskRequest, opts ...grpc.CallOption) (*Task, error)
+	ListTaskHistory(ctx context.Context, in *TaskHistoryRequest, opts ...grpc.CallOption) (*TaskHistoryResponse, error)
 	ListTasks(ctx context.Context, in *WorkflowRequest, opts ...grpc.CallOption) (*ListTasksResponse, error)
 	CountTasks(ctx context.Context, in *WorkflowRequest, opts ...grpc.CallOption) (*CountTasksResponse, error)
 	HealthCheck(ctx context.Context, in *HealthCheckRequest, opts ...grpc.CallOption) (*HealthCheckResponse, error)
@@ -59,6 +63,26 @@ func (c *taskServiceClient) GetTask(ctx context.Context, in *GetTaskRequest, opt
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(Task)
 	err := c.cc.Invoke(ctx, TaskService_GetTask_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *taskServiceClient) CancelTask(ctx context.Context, in *CancelTaskRequest, opts ...grpc.CallOption) (*Task, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(Task)
+	err := c.cc.Invoke(ctx, TaskService_CancelTask_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *taskServiceClient) ListTaskHistory(ctx context.Context, in *TaskHistoryRequest, opts ...grpc.CallOption) (*TaskHistoryResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TaskHistoryResponse)
+	err := c.cc.Invoke(ctx, TaskService_ListTaskHistory_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +125,8 @@ func (c *taskServiceClient) HealthCheck(ctx context.Context, in *HealthCheckRequ
 type TaskServiceServer interface {
 	CreateTask(context.Context, *CreateTaskRequest) (*Task, error)
 	GetTask(context.Context, *GetTaskRequest) (*Task, error)
+	CancelTask(context.Context, *CancelTaskRequest) (*Task, error)
+	ListTaskHistory(context.Context, *TaskHistoryRequest) (*TaskHistoryResponse, error)
 	ListTasks(context.Context, *WorkflowRequest) (*ListTasksResponse, error)
 	CountTasks(context.Context, *WorkflowRequest) (*CountTasksResponse, error)
 	HealthCheck(context.Context, *HealthCheckRequest) (*HealthCheckResponse, error)
@@ -119,6 +145,12 @@ func (UnimplementedTaskServiceServer) CreateTask(context.Context, *CreateTaskReq
 }
 func (UnimplementedTaskServiceServer) GetTask(context.Context, *GetTaskRequest) (*Task, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetTask not implemented")
+}
+func (UnimplementedTaskServiceServer) CancelTask(context.Context, *CancelTaskRequest) (*Task, error) {
+	return nil, status.Error(codes.Unimplemented, "method CancelTask not implemented")
+}
+func (UnimplementedTaskServiceServer) ListTaskHistory(context.Context, *TaskHistoryRequest) (*TaskHistoryResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListTaskHistory not implemented")
 }
 func (UnimplementedTaskServiceServer) ListTasks(context.Context, *WorkflowRequest) (*ListTasksResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListTasks not implemented")
@@ -182,6 +214,42 @@ func _TaskService_GetTask_Handler(srv interface{}, ctx context.Context, dec func
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(TaskServiceServer).GetTask(ctx, req.(*GetTaskRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _TaskService_CancelTask_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelTaskRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TaskServiceServer).CancelTask(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TaskService_CancelTask_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TaskServiceServer).CancelTask(ctx, req.(*CancelTaskRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _TaskService_ListTaskHistory_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TaskHistoryRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TaskServiceServer).ListTaskHistory(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TaskService_ListTaskHistory_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TaskServiceServer).ListTaskHistory(ctx, req.(*TaskHistoryRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -254,6 +322,14 @@ var TaskService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetTask",
 			Handler:    _TaskService_GetTask_Handler,
+		},
+		{
+			MethodName: "CancelTask",
+			Handler:    _TaskService_CancelTask_Handler,
+		},
+		{
+			MethodName: "ListTaskHistory",
+			Handler:    _TaskService_ListTaskHistory_Handler,
 		},
 		{
 			MethodName: "ListTasks",
