@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -90,15 +91,25 @@ func newTestRepository(t *testing.T) *Repository {
 		pool.Close()
 	})
 
-	migration, err := os.ReadFile(
-		"../../migrations/001_tasks.sql",
-	)
+	files, err := filepath.Glob("../../migrations/*.sql")
+
 	if err != nil {
-		t.Fatalf("read migration: %v", err)
+		t.Fatal(err)
 	}
 
-	if _, err := pool.Exec(ctx, string(migration)); err != nil {
-		t.Fatalf("apply migration: %v", err)
+	if len(files) == 0 {
+		t.Fatal("no migrations found")
+	}
+
+	for _, file := range files {
+		migration, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("read migration: %s: %v", file, err)
+		}
+
+		if _, err := pool.Exec(ctx, string(migration)); err != nil {
+			t.Fatalf("apply migration: %s: %v", file, err)
+		}
 	}
 
 	return NewRepository(pool)

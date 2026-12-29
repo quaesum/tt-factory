@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -19,15 +20,46 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 
 // Keep the same compact ID representation as the memory repository.
 const columns = `replace(id::text, '-', ''), workflow_id, task_type, status, idempotency_key, created_at`
+const claimedColumns = columns + `, lease_token::text, lease_expires_at`
 
 func scan(row pgx.Row) (task.Task, error) {
 	var job task.Task
-	err := row.Scan(&job.ID, &job.WorkflowID, &job.Type, &job.Status, &job.IdempotencyKey, &job.CreatedAt)
+	err := row.Scan(
+		&job.ID,
+		&job.WorkflowID,
+		&job.Type,
+		&job.Status,
+		&job.IdempotencyKey,
+		&job.CreatedAt,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return task.Task{}, task.ErrNotFound
 	}
 	job.CreatedAt = job.CreatedAt.UTC()
 	return job, err
+}
+
+func scanClaimed(row pgx.Row) (task.ClaimedTask, error) {
+	var job task.ClaimedTask
+	err := row.Scan(
+		&job.ID,
+		&job.WorkflowID,
+		&job.Type,
+		&job.Status,
+		&job.IdempotencyKey,
+		&job.CreatedAt,
+		&job.LeaseToken,
+		&job.LeaseExpiresAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return task.ClaimedTask{}, task.ErrNoTasks
+	}
+	if err != nil {
+		return task.ClaimedTask{}, err
+	}
+	job.CreatedAt = job.CreatedAt.UTC()
+	job.LeaseExpiresAt = job.LeaseExpiresAt.UTC()
+	return job, nil
 }
 
 func (r *Repository) Insert(ctx context.Context, job task.Task) (task.Task, error) {
@@ -96,6 +128,59 @@ func (r *Repository) Claim(ctx context.Context) (task.Task, error) {
 	return res, err
 }
 
+func (r *Repository) ClaimWithLease(ctx context.Context, leaseDuration time.Duration) (task.ClaimedTask, error) {
+	if leaseDuration < time.Microsecond {
+		return task.ClaimedTask{}, task.ErrLeaseDuration
+	}
+	query :=
+		`WITH next_task AS (
+		SELECT id AS candidate_id
+		FROM tasks
+		WHERE status = $1
+		ORDER BY created_at ASC, id ASC
+		LIMIT 1
+		FOR UPDATE SKIP LOCKED
+		)
+		UPDATE tasks AS t
+		SET status = $2,
+			lease_token = gen_random_uuid(),
+			lease_expires_at = now() + $3 * INTERVAL '1 microsecond'
+		FROM next_task
+		WHERE t.id = next_task.candidate_id
+		RETURNING ` + claimedColumns
+
+	return scanClaimed(r.pool.QueryRow(
+		ctx,
+		query,
+		task.Queued,
+		task.Running,
+		leaseDuration.Microseconds(),
+	))
+}
+
+func (r *Repository) RenewLease(ctx context.Context, id string, leaseToken string, leaseDuration time.Duration) error {
+	if leaseDuration < time.Microsecond {
+		return task.ErrLeaseDuration
+	}
+
+	result, err := r.pool.Exec(ctx,
+		`UPDATE tasks
+	SET lease_expires_at = now() + $1 * INTERVAL '1 microsecond'
+	WHERE id = $2
+		AND lease_token = $3
+		AND status = $4
+		AND lease_expires_at > now()
+	`, leaseDuration.Microseconds(), id, leaseToken, task.Running,
+	)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return task.ErrLeaseLost
+	}
+	return nil
+}
+
 func (r *Repository) Complete(ctx context.Context, id string) error {
 	return r.finish(ctx, id, task.Succeeded)
 }
@@ -118,4 +203,49 @@ func (r *Repository) finish(ctx context.Context, id string, status task.Status) 
 		return task.ErrInvalidTransition
 	}
 	return nil
+}
+
+func (r *Repository) CompleteWithLease(ctx context.Context, id string, leaseToken string) error {
+	return r.finishWithLease(ctx, id, leaseToken, task.Succeeded)
+}
+
+func (r *Repository) FailWithLease(ctx context.Context, id string, leaseToken string) error {
+	return r.finishWithLease(ctx, id, leaseToken, task.Failed)
+}
+
+func (r *Repository) finishWithLease(ctx context.Context, id string, leaseToken string, status task.Status) error {
+	result, err := r.pool.Exec(ctx,
+		`UPDATE TASKS
+		SET status = $1,
+			lease_token = NULL,
+			lease_expires_at = NULL
+		WHERE id = $2
+			AND lease_token=$3
+			AND status = $4
+			AND lease_expires_at > now()`, status, id, leaseToken, task.Running)
+
+	if err != nil {
+		return err
+	}
+
+	if result.RowsAffected() == 0 {
+		return task.ErrLeaseLost
+	}
+	return nil
+}
+
+func (r *Repository) RequeueExpired(ctx context.Context) (int64, error) {
+	result, err := r.pool.Exec(ctx, `
+	UPDATE tasks
+	SET status = $1,
+		lease_token = NULL,
+		lease_expires_at = NULL
+	WHERE status = $2
+		AND lease_expires_at <= now()`, task.Queued, task.Running)
+
+	if err != nil {
+		return 0, err
+	}
+
+	return result.RowsAffected(), nil
 }

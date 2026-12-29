@@ -248,6 +248,208 @@ func TestClaimConcurrent(t *testing.T) {
 	}
 }
 
+func TestClaimWithLeaseInvalidDuration(t *testing.T) {
+	// Validation must happen before any attempt to access the pool.
+	repo := &Repository{}
+	for _, d := range []time.Duration{-time.Second, 0, time.Microsecond - 1} {
+		got, err := repo.ClaimWithLease(t.Context(), d)
+		if !errors.Is(err, task.ErrLeaseDuration) || got != (task.ClaimedTask{}) {
+			t.Errorf("ClaimWithLease(%v) = %+v, %v; want empty task, ErrLeaseDuration", d, got, err)
+		}
+	}
+}
+
+func TestClaimWithLease(t *testing.T) {
+	repo := newTestRepository(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	dbTime := func() time.Time {
+		t.Helper()
+		var now time.Time
+		if err := repo.pool.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
+			t.Fatal(err)
+		}
+		return now
+	}
+
+	want := insertClaimTask(t, ctx, repo, 1, time.Now().UTC().Truncate(time.Microsecond), task.Queued)
+	want.Status = task.Running
+	const duration = 30*time.Second + 456*time.Millisecond + 123*time.Microsecond
+	before := dbTime()
+	got, err := repo.ClaimWithLease(ctx, duration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := dbTime()
+	if got.Task != want || got.LeaseToken == "" || got.LeaseExpiresAt.Location() != time.UTC {
+		t.Fatalf("unexpected claim: %+v; want task %+v with a token and UTC expiry", got, want)
+	}
+	if got.LeaseExpiresAt.Before(before.Add(duration)) || got.LeaseExpiresAt.After(after.Add(duration)) {
+		t.Fatalf("expiry %v outside [%v, %v]", got.LeaseExpiresAt, before.Add(duration), after.Add(duration))
+	}
+	var status task.Status
+	var token string
+	var expires time.Time
+	err = repo.pool.QueryRow(ctx, `
+		SELECT status, lease_token::text, lease_expires_at FROM tasks WHERE id = $1`,
+		want.ID).Scan(&status, &token, &expires)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != task.Running || token != got.LeaseToken || !expires.Equal(got.LeaseExpiresAt) {
+		t.Fatalf("stored lease = %s, %s, %v; claim = %+v", status, token, expires, got)
+	}
+	next, err := repo.ClaimWithLease(ctx, duration)
+	if !errors.Is(err, task.ErrNoTasks) || next != (task.ClaimedTask{}) {
+		t.Fatalf("second claim = %+v, %v; want empty task, ErrNoTasks", next, err)
+	}
+}
+
+func TestClaimWithLeaseConcurrent(t *testing.T) {
+	repo := newTestRepository(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const jobs, attempts = 8, 16
+	pending := make(map[string]bool)
+	for i := range jobs {
+		job := insertClaimTask(t, ctx, repo, i+1, time.Unix(0, 0).UTC(), task.Queued)
+		pending[job.ID] = true
+	}
+	type result struct {
+		job task.ClaimedTask
+		err error
+	}
+	start := make(chan struct{})
+	results := make(chan result, attempts)
+	for range attempts {
+		go func() {
+			<-start
+			job, err := repo.ClaimWithLease(ctx, time.Minute)
+			results <- result{job, err}
+		}()
+	}
+	close(start)
+
+	tokens := make(map[string]bool)
+	empty := 0
+	for range attempts {
+		r := <-results
+		if errors.Is(r.err, task.ErrNoTasks) && r.job == (task.ClaimedTask{}) {
+			empty++
+			continue
+		}
+		if r.err != nil || !pending[r.job.ID] || r.job.Status != task.Running ||
+			r.job.LeaseToken == "" || tokens[r.job.LeaseToken] {
+			t.Errorf("unexpected or duplicate lease: %+v, %v", r.job, r.err)
+			continue
+		}
+		delete(pending, r.job.ID)
+		tokens[r.job.LeaseToken] = true
+	}
+	if len(pending) != 0 || empty != attempts-jobs {
+		t.Fatalf("unclaimed = %d, empty results = %d; want 0, %d", len(pending), empty, attempts-jobs)
+	}
+}
+
+func TestRenewLeaseInvalidDuration(t *testing.T) {
+	repo := &Repository{}
+	for _, d := range []time.Duration{-time.Second, 0, time.Microsecond - 1} {
+		if err := repo.RenewLease(t.Context(), "", "", d); !errors.Is(err, task.ErrLeaseDuration) {
+			t.Errorf("RenewLease(%v) = %v, want ErrLeaseDuration", d, err)
+		}
+	}
+}
+
+func TestRenewLease(t *testing.T) {
+	repo := newTestRepository(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	insertClaimTask(t, ctx, repo, 1, time.Now(), task.Queued)
+	job, err := repo.ClaimWithLease(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	read := func() task.ClaimedTask {
+		t.Helper()
+		got, err := scanClaimed(repo.pool.QueryRow(ctx, `SELECT `+claimedColumns+` FROM tasks WHERE id = $1`, job.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	const duration = 2*time.Minute + 123*time.Millisecond
+	var before, after time.Time
+	if err := repo.pool.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.RenewLease(ctx, job.ID, job.LeaseToken, duration); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.pool.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	got := read()
+	if got.Task != job.Task || got.LeaseToken != job.LeaseToken {
+		t.Fatalf("renewal changed task or token: before %+v, after %+v", job, got)
+	}
+	if got.LeaseExpiresAt.Before(before.Add(duration)) || got.LeaseExpiresAt.After(after.Add(duration)) {
+		t.Fatalf("expiry %v outside [%v, %v]", got.LeaseExpiresAt, before.Add(duration), after.Add(duration))
+	}
+
+	const other = "00000000-0000-0000-0000-000000000000"
+	cancelled, stop := context.WithCancel(ctx)
+	stop()
+	for _, tt := range []struct {
+		name, id, token string
+		ctx             context.Context
+		setup           string
+		want            error
+	}{
+		{"wrong token", job.ID, other, ctx, "", task.ErrLeaseLost},
+		{"missing task", other, job.LeaseToken, ctx, "", task.ErrLeaseLost},
+		{"cancelled", job.ID, job.LeaseToken, cancelled, "", context.Canceled},
+		{"completed", job.ID, job.LeaseToken, ctx, `UPDATE tasks SET status = 'succeeded'`, task.ErrLeaseLost},
+		{"expired", job.ID, job.LeaseToken, ctx, `UPDATE tasks SET status = 'running', lease_expires_at = now() - interval '1 second'`, task.ErrLeaseLost},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.setup != "" {
+				if _, err := repo.pool.Exec(ctx, tt.setup); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := read()
+			if err := repo.RenewLease(tt.ctx, tt.id, tt.token, duration); !errors.Is(err, tt.want) {
+				t.Errorf("RenewLease() = %v, want %v", err, tt.want)
+			}
+			if after := read(); after != before {
+				t.Errorf("rejected renewal changed task: before %+v, after %+v", before, after)
+			}
+		})
+	}
+}
+
+func TestRenewLeaseDatabaseError(t *testing.T) {
+	repo := newTestRepository(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	insertClaimTask(t, ctx, repo, 1, time.Now(), task.Queued)
+	job, err := repo.ClaimWithLease(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// NOT VALID skips existing rows but still checks every new update.
+	if _, err := repo.pool.Exec(ctx, `ALTER TABLE tasks ADD CONSTRAINT reject_renewal CHECK (false) NOT VALID`); err != nil {
+		t.Fatal(err)
+	}
+	err = repo.RenewLease(ctx, job.ID, job.LeaseToken, time.Minute)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "reject_renewal" {
+		t.Fatalf("RenewLease() = %v, want reject_renewal constraint violation", err)
+	}
+}
+
 func TestClaimSkipLocked(t *testing.T) {
 	repo := newTestRepository(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -427,4 +629,224 @@ func TestConcurrentFinish(t *testing.T) {
 	if got, err := repo.Get(ctx, want.ID); err != nil || got != want {
 		t.Fatalf("Get() = %+v, %v; want winning result %+v", got, err, want)
 	}
+}
+
+func assertLeaseFinalized(t *testing.T, ctx context.Context, repo *Repository, want task.Task) {
+	t.Helper()
+	if got, err := repo.Get(ctx, want.ID); err != nil || got != want {
+		t.Fatalf("Get() = %+v, %v; want %+v", got, err, want)
+	}
+	var cleared bool
+	err := repo.pool.QueryRow(ctx, `
+		SELECT lease_token IS NULL AND lease_expires_at IS NULL FROM tasks WHERE id = $1`,
+		want.ID).Scan(&cleared)
+	if err != nil || !cleared {
+		t.Fatalf("lease cleared = %v, error = %v", cleared, err)
+	}
+}
+
+func TestFinishWithLease(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		finish func(*Repository, context.Context, string, string) error
+		status task.Status
+	}{
+		{"CompleteWithLease", (*Repository).CompleteWithLease, task.Succeeded},
+		{"FailWithLease", (*Repository).FailWithLease, task.Failed},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := newTestRepository(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			want := insertClaimTask(t, ctx, repo, 1, time.Unix(0, 0).UTC(), task.Queued)
+			job, err := repo.ClaimWithLease(ctx, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const other = "00000000-0000-0000-0000-000000000000"
+			cancelled, stop := context.WithCancel(ctx)
+			stop()
+			for _, invalid := range []struct {
+				ctx       context.Context
+				id, token string
+				want      error
+			}{
+				{ctx, job.ID, other, task.ErrLeaseLost},
+				{ctx, other, job.LeaseToken, task.ErrLeaseLost},
+				{cancelled, job.ID, job.LeaseToken, context.Canceled},
+			} {
+				if err := tt.finish(repo, invalid.ctx, invalid.id, invalid.token); !errors.Is(err, invalid.want) {
+					t.Fatalf("finish(%s) = %v, want %v", invalid.id, err, invalid.want)
+				}
+			}
+			if err := tt.finish(repo, ctx, job.ID, job.LeaseToken); err != nil {
+				t.Fatal(err)
+			}
+			if err := tt.finish(repo, ctx, job.ID, job.LeaseToken); !errors.Is(err, task.ErrLeaseLost) {
+				t.Fatalf("repeated finish = %v, want ErrLeaseLost", err)
+			}
+			want.Status = tt.status
+			assertLeaseFinalized(t, ctx, repo, want)
+		})
+	}
+}
+
+func TestFinishWithExpiredLease(t *testing.T) {
+	repo := newTestRepository(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	insertClaimTask(t, ctx, repo, 1, time.Unix(0, 0).UTC(), task.Queued)
+	job, err := repo.ClaimWithLease(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.LeaseExpiresAt = time.Unix(1, 0).UTC()
+	if _, err := repo.pool.Exec(ctx, `UPDATE tasks SET lease_expires_at = $1 WHERE id = $2`,
+		job.LeaseExpiresAt, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, finish := range []func(context.Context, string, string) error{repo.CompleteWithLease, repo.FailWithLease} {
+		if err := finish(ctx, job.ID, job.LeaseToken); !errors.Is(err, task.ErrLeaseLost) {
+			t.Fatalf("expired lease: got %v, want ErrLeaseLost", err)
+		}
+	}
+	got, err := scanClaimed(repo.pool.QueryRow(ctx, `SELECT `+claimedColumns+` FROM tasks WHERE id = $1`, job.ID))
+	if err != nil || got != job {
+		t.Fatalf("expected unchanged expired lease, got %+v, %v", got, err)
+	}
+}
+
+func TestConcurrentFinishWithLease(t *testing.T) {
+	repo := newTestRepository(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	want := insertClaimTask(t, ctx, repo, 1, time.Unix(0, 0).UTC(), task.Queued)
+	job, err := repo.ClaimWithLease(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		status task.Status
+		err    error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	go func() {
+		<-start
+		results <- result{task.Succeeded, repo.CompleteWithLease(ctx, job.ID, job.LeaseToken)}
+	}()
+	go func() {
+		<-start
+		results <- result{task.Failed, repo.FailWithLease(ctx, job.ID, job.LeaseToken)}
+	}()
+	close(start)
+	winner, loser := <-results, <-results
+	if winner.err != nil {
+		winner, loser = loser, winner
+	}
+	if winner.err != nil || !errors.Is(loser.err, task.ErrLeaseLost) {
+		t.Fatalf("expected one success and one ErrLeaseLost, got %v and %v", winner.err, loser.err)
+	}
+	want.Status = winner.status
+	assertLeaseFinalized(t, ctx, repo, want)
+}
+
+func TestRequeueExpired(t *testing.T) {
+	repo := newTestRepository(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	var expired []task.Task
+	for i, status := range []task.Status{task.Running, task.Running, task.Running, task.Running,
+		task.Queued, task.Succeeded, task.Failed, "cancelling", "cancelled"} {
+		job := insertClaimTask(t, ctx, repo, i+1, time.Unix(0, 0).UTC(), status)
+		seconds := -60
+		switch i {
+		case 0, 1:
+			job.Status = task.Queued
+			expired = append(expired, job)
+		case 2:
+			seconds = 60
+		case 3:
+			continue // Legacy running task without a lease.
+		}
+		// Expired timestamps on non-running rows exercise the status predicate.
+		if _, err := repo.pool.Exec(ctx, `
+			UPDATE tasks SET lease_token = gen_random_uuid(),
+				lease_expires_at = now() + $1 * INTERVAL '1 second'
+			WHERE id = $2`, seconds, job.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unchangedRows := func() string {
+		t.Helper()
+		var rows string
+		err := repo.pool.QueryRow(ctx, `
+			SELECT json_agg(t ORDER BY id)::text FROM tasks t WHERE id NOT IN ($1, $2)`,
+			expired[0].ID, expired[1].ID).Scan(&rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	before := unchangedRows()
+	cancelled, stop := context.WithCancel(ctx)
+	stop()
+	if n, err := repo.RequeueExpired(cancelled); n != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled RequeueExpired() = %d, %v", n, err)
+	}
+	for _, want := range []int64{2, 0} {
+		if n, err := repo.RequeueExpired(ctx); err != nil || n != want {
+			t.Fatalf("RequeueExpired() = %d, %v; want %d, nil", n, err, want)
+		}
+		for _, job := range expired {
+			assertLeaseFinalized(t, ctx, repo, job)
+		}
+		if unchangedRows() != before {
+			t.Fatal("recovery modified unrelated tasks")
+		}
+	}
+}
+
+func TestLeaseReclaimRejectsPreviousOwner(t *testing.T) {
+	repo := newTestRepository(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	want := insertClaimTask(t, ctx, repo, 1, time.Unix(0, 0).UTC(), task.Queued)
+	a, err := repo.ClaimWithLease(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.pool.Exec(ctx, `
+		UPDATE tasks SET lease_expires_at = now() - INTERVAL '1 second' WHERE id = $1`, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := repo.RequeueExpired(ctx); err != nil || n != 1 {
+		t.Fatalf("RequeueExpired() = %d, %v; want 1, nil", n, err)
+	}
+	b, err := repo.ClaimWithLease(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Task != a.Task || b.Status != task.Running || b.LeaseToken == "" || b.LeaseToken == a.LeaseToken {
+		t.Fatal("expected the same running task with a new lease token")
+	}
+	checkRejected := func(operation string, err error) {
+		t.Helper()
+		if !errors.Is(err, task.ErrLeaseLost) {
+			t.Fatalf("%s with stale token = %v, want ErrLeaseLost", operation, err)
+		}
+		got, err := scanClaimed(repo.pool.QueryRow(ctx, `SELECT `+claimedColumns+` FROM tasks WHERE id = $1`, b.ID))
+		if err != nil || got != b {
+			t.Fatalf("%s changed the new owner's lease or task: %+v, %v", operation, got, err)
+		}
+	}
+	checkRejected("RenewLease", repo.RenewLease(ctx, a.ID, a.LeaseToken, 2*time.Minute))
+	checkRejected("CompleteWithLease", repo.CompleteWithLease(ctx, a.ID, a.LeaseToken))
+	checkRejected("FailWithLease", repo.FailWithLease(ctx, a.ID, a.LeaseToken))
+	if err := repo.CompleteWithLease(ctx, b.ID, b.LeaseToken); err != nil {
+		t.Fatal(err)
+	}
+	want.Status = task.Succeeded
+	assertLeaseFinalized(t, ctx, repo, want)
 }

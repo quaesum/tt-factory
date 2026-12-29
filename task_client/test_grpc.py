@@ -19,9 +19,24 @@ class TaskAPI(unittest.TestCase):
         docker = ["docker", "compose", "exec", "-T", "postgres"]
         subprocess.run(docker + ["createdb", "-U", "tt", db], check=True)
         cls.addClassCleanup(subprocess.run, docker + ["dropdb", "-U", "tt", db], check=True)
-        migration = Path("services/task-manager/migrations/001_tasks.sql")
-        subprocess.run(docker + ["psql", "-U", "tt", "-d", db, "-v", "ON_ERROR_STOP=1"],
-                       input=migration.read_bytes(), check=True)
+        directory = Path("services/task-manager/migrations")
+        migrations = sorted(directory.glob("*.sql"))
+        if len(migrations) == 0:
+            raise RuntimeError("no migrations found")
+        for migration in migrations:
+            try:
+                subprocess.run(
+                    docker + [
+                        "psql", "-X", "-U", "tt",
+                        "-d", db, "-v", "ON_ERROR_STOP=1",
+                    ],
+                    input=migration.read_bytes(),
+                    check=True,
+                )
+            except (OSError, subprocess.CalledProcessError) as exc:
+                raise RuntimeError(
+                    f"failed to apply migration: {migration}"
+                ) from exc
         url = os.environ["DATABASE_URL"].replace("/tt_tasks?", f"/{db}?")
         if f"/{db}?" not in url:
             raise RuntimeError("expected local Compose URL")
