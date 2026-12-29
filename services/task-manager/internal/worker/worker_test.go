@@ -38,6 +38,7 @@ func (f executeFunc) Execute(ctx context.Context, job task.Task) error {
 }
 
 type fakeQueue struct {
+	renew renewFunc
 	claim func(context.Context) (task.Task, error)
 	calls int
 	id    string
@@ -45,18 +46,35 @@ type fakeQueue struct {
 	err   error
 }
 
-func (q *fakeQueue) Claim(ctx context.Context) (task.Task, error) {
+func (q *fakeQueue) ClaimWithLease(ctx context.Context, duration time.Duration) (task.ClaimedTask, error) {
 	if q.claim != nil {
-		return q.claim(ctx)
+		job, err := q.claim(ctx)
+		if err != nil {
+			return task.ClaimedTask{}, err
+		}
+		return task.ClaimedTask{Task: job, LeaseToken: "token-" + job.ID, LeaseExpiresAt: time.Now().Add(duration)}, nil
 	}
-	return task.Task{}, task.ErrNoTasks
+	return task.ClaimedTask{}, task.ErrNoTasks
 }
 
-func (q *fakeQueue) Complete(ctx context.Context, id string) error {
+func (q *fakeQueue) RenewLease(ctx context.Context, id, token string, duration time.Duration) error {
+	if q.renew != nil {
+		return q.renew(ctx, id, token, duration)
+	}
+	return nil
+}
+
+func (q *fakeQueue) CompleteWithLease(ctx context.Context, id, token string) error {
+	if token != "token-"+id {
+		return task.ErrLeaseLost
+	}
 	return q.record(ctx, id, task.Succeeded)
 }
 
-func (q *fakeQueue) Fail(ctx context.Context, id string) error {
+func (q *fakeQueue) FailWithLease(ctx context.Context, id, token string) error {
+	if token != "token-"+id {
+		return task.ErrLeaseLost
+	}
 	return q.record(ctx, id, task.Failed)
 }
 
@@ -77,7 +95,7 @@ func TestNewWorkerInvalidConfig(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
 		id       int
-		queue    Queue
+		queue    LeaseQueue
 		executor Executor
 		interval time.Duration
 		logger   *slog.Logger
@@ -91,7 +109,9 @@ func TestNewWorkerInvalidConfig(t *testing.T) {
 		{"nil logger", 1, q, e, time.Second, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			w, err := NewWorker(tt.id, tt.queue, tt.executor, tt.interval, tt.logger)
+			cfg := testPoolConfig().workerConfig()
+			cfg.PollInterval = tt.interval
+			w, err := NewWorker(tt.id, tt.queue, tt.executor, cfg, tt.logger)
 			if w != nil || err == nil {
 				t.Fatalf("NewWorker() = %v, %v; want nil worker and error", w, err)
 			}
@@ -99,9 +119,29 @@ func TestNewWorkerInvalidConfig(t *testing.T) {
 	}
 }
 
-func newTestWorker(t *testing.T, queue Queue, executor Executor) *Worker {
+func TestNewWorkerLeaseConfig(t *testing.T) {
+	for _, tt := range []struct {
+		lease, heartbeat time.Duration
+		valid            bool
+	}{
+		{999, 500, false},
+		{time.Microsecond, 999, true},
+		{time.Second, 0, false},
+		{time.Second, -1, false},
+		{time.Second, time.Second, false},
+		{time.Second, 2 * time.Second, false},
+	} {
+		cfg := WorkerConfig{PollInterval: time.Second, LeaseDuration: tt.lease, HeartbeatInterval: tt.heartbeat}
+		w, err := NewWorker(1, &fakeQueue{}, &ErrorExecutor{}, cfg, slog.New(slog.DiscardHandler))
+		if (err == nil) != tt.valid || (w != nil) != tt.valid {
+			t.Errorf("config %+v: worker=%v error=%v", cfg, w, err)
+		}
+	}
+}
+
+func newTestWorker(t *testing.T, queue LeaseQueue, executor Executor) *Worker {
 	t.Helper()
-	w, err := NewWorker(1, queue, executor, time.Second, slog.New(slog.DiscardHandler))
+	w, err := NewWorker(1, queue, executor, testPoolConfig().workerConfig(), slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +200,8 @@ func TestProcess(t *testing.T) {
 				cancel() // Shutdown starts after execution but before persistence.
 				return err
 			}))
-			if err := w.process(ctx, job); !errors.Is(err, tt.saveErr) {
+			claimed := task.ClaimedTask{Task: job, LeaseToken: "token-" + job.ID}
+			if err := processWithLease(ctx, w.executor, q, claimed, w.config.LeaseDuration, w.config.HeartbeatInterval, w.logger); !errors.Is(err, tt.saveErr) {
 				t.Fatalf("process() = %v, want %v", err, tt.saveErr)
 			}
 			if calls != 1 || q.calls != 1 || q.id != job.ID || q.state != tt.state {
@@ -181,7 +222,8 @@ func TestProcessInterrupted(t *testing.T) {
 		return fmt.Errorf("execute: %w", ctx.Err())
 	}))
 	for range 2 {
-		if err := w.process(ctx, task.Task{ID: "abc"}); !errors.Is(err, context.Canceled) {
+		job := task.ClaimedTask{Task: task.Task{ID: "abc"}, LeaseToken: "token-abc"}
+		if err := processWithLease(ctx, w.executor, q, job, w.config.LeaseDuration, w.config.HeartbeatInterval, w.logger); !errors.Is(err, context.Canceled) {
 			t.Fatalf("process() = %v, want context.Canceled", err)
 		}
 	}
@@ -303,6 +345,41 @@ func singleJobQueue(t *testing.T) *fakeQueue {
 		claimed = true
 		return task.Task{ID: "abc", Status: task.Running}, nil
 	}}
+}
+
+func TestRunHeartbeatDuringGracefulShutdown(t *testing.T) {
+	for _, lose := range []bool{false, true} {
+		t.Run(fmt.Sprintf("loseLease=%t", lose), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				intake, stop := context.WithCancel(t.Context())
+				defer stop()
+				time.AfterFunc(time.Second, stop)
+				q := singleJobQueue(t)
+				start := time.Now()
+				renewals := 0
+				q.renew = func(ctx context.Context, id, token string, duration time.Duration) error {
+					renewals++
+					if ctx.Err() != nil || id != "abc" || token != "token-abc" || duration != 30*time.Second ||
+						time.Since(start) != time.Duration(renewals)*10*time.Second {
+						t.Error("unexpected renewal during shutdown")
+					}
+					if lose && renewals == 2 {
+						return task.ErrLeaseLost
+					}
+					return nil
+				}
+				w := newTestWorker(t, q, &SleepExecutor{Duration: 35 * time.Second})
+				err := w.Run(intake, t.Context())
+				if lose {
+					if !errors.Is(err, task.ErrLeaseLost) || renewals != 2 || q.calls != 0 || time.Since(start) != 20*time.Second {
+						t.Fatalf("lost lease: err=%v renewals=%d saves=%d", err, renewals, q.calls)
+					}
+				} else if err != nil || renewals != 3 || q.calls != 1 || q.state != task.Succeeded {
+					t.Fatalf("graceful shutdown: err=%v renewals=%d saves=%d", err, renewals, q.calls)
+				}
+			})
+		})
+	}
 }
 
 func TestRunGracefulShutdown(t *testing.T) {

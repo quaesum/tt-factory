@@ -10,10 +10,12 @@ import (
 	"github.com/quaesum/tt-factory/services/task-manager/internal/task"
 )
 
-type Queue interface {
-	Claim(ctx context.Context) (task.Task, error)
-	Complete(ctx context.Context, id string) error
-	Fail(ctx context.Context, id string) error
+type LeaseQueue interface {
+	LeaseRenewer
+	ClaimWithLease(ctx context.Context, leaseDuration time.Duration) (task.ClaimedTask, error)
+
+	CompleteWithLease(ctx context.Context, id string, leaseToken string) error
+	FailWithLease(ctx context.Context, id string, leaseToken string) error
 }
 
 type Executor interface {
@@ -21,33 +23,40 @@ type Executor interface {
 }
 
 type Worker struct {
-	id           int
-	queue        Queue
-	executor     Executor
-	pollInterval time.Duration
-	logger       *slog.Logger
+	id       int
+	queue    LeaseQueue
+	executor Executor
+	config   WorkerConfig
+	logger   *slog.Logger
+}
+
+type WorkerConfig struct {
+	PollInterval      time.Duration
+	LeaseDuration     time.Duration
+	HeartbeatInterval time.Duration
 }
 
 // NewWorker creates a Worker that processes one task at a time.
-func NewWorker(id int, queue Queue, executor Executor, pollInterval time.Duration, logger *slog.Logger) (*Worker, error) {
-	switch {
-	case id <= 0:
-		return nil, fmt.Errorf("worker ID must be positive, got %d", id)
-	case queue == nil:
-		return nil, errors.New("queue is required")
-	case executor == nil:
-		return nil, errors.New("executor is required")
-	case pollInterval <= 0:
-		return nil, fmt.Errorf("poll interval must be positive, got %s", pollInterval)
-	case logger == nil:
+func NewWorker(id int, queue LeaseQueue, executor Executor, config WorkerConfig, logger *slog.Logger) (*Worker, error) {
+	err := errors.Join(
+		mustBePositive("worker id", id),
+		config.Validate(),
+		mustNotBeNil("queue", queue),
+		mustNotBeNil("executor", executor),
+	)
+	if logger == nil {
 		return nil, errors.New("logger is required")
 	}
+	if err != nil {
+		return nil, err
+	}
+
 	return &Worker{
-		id:           id,
-		queue:        queue,
-		executor:     executor,
-		pollInterval: pollInterval,
-		logger:       logger.With("worker_id", id),
+		id:       id,
+		queue:    queue,
+		executor: executor,
+		config:   config,
+		logger:   logger.With("worker_id", id),
 	}, nil
 }
 
@@ -77,9 +86,17 @@ func (w *Worker) Run(intakeCtx, executionCtx context.Context) error {
 			return nil
 		}
 
-		job, err := w.queue.Claim(claimCtx)
+		job, err := w.queue.ClaimWithLease(claimCtx, w.config.LeaseDuration)
 		if err == nil {
-			if err := w.process(executionCtx, job); err != nil {
+			if err := processWithLease(
+				executionCtx,
+				w.executor,
+				w.queue,
+				job,
+				w.config.LeaseDuration,
+				w.config.HeartbeatInterval,
+				w.logger,
+			); err != nil {
 				return fmt.Errorf("worker %d: %w", w.id, err)
 			}
 			continue
@@ -98,42 +115,64 @@ func (w *Worker) Run(intakeCtx, executionCtx context.Context) error {
 	}
 }
 
+func (c WorkerConfig) Validate() error {
+	return errors.Join(
+		mustBePositive("poll interval", c.PollInterval),
+		mustBePositive("heart beat interval", c.HeartbeatInterval),
+		validateHeartbeatInterval(c.HeartbeatInterval, c.LeaseDuration),
+	)
+}
+
 func (w *Worker) wait(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
-	case <-time.After(w.pollInterval):
+	case <-time.After(w.config.PollInterval):
 	}
 	return ctx.Err()
 }
 
-func (w *Worker) process(ctx context.Context, job task.Task) error {
+func processWithLease(ctx context.Context, executor Executor, queue LeaseQueue, job task.ClaimedTask,
+	leaseDuration time.Duration, heartbeatInterval time.Duration, logger *slog.Logger) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	log := w.logger.With("task_id", job.ID, "workflow_id", job.WorkflowID, "task_type", job.Type)
+
+	log := logger.With("task_id", job.ID, "workflow_id", job.WorkflowID, "task_type", job.Type)
 	log.Info("task started")
 	start := time.Now()
-	execErr := w.executor.Execute(ctx, job)
+	execErr, heartbeatErr := executeWithHeartbeat(ctx, executor, queue, job, leaseDuration, heartbeatInterval)
 	log = log.With("duration", time.Since(start))
-	if err := ctx.Err(); err != nil && (errors.Is(execErr, err) || errors.Is(execErr, context.Cause(ctx))) {
+	if err := interruptionError(ctx, execErr, heartbeatErr); err != nil {
 		log.Warn("task interrupted", "error", err)
 		return err
 	}
 
-	// A finished execution still needs its result persisted during shutdown.
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if execErr != nil {
 		log.Error("task execution failed", "error", execErr)
-		if err := w.queue.Fail(saveCtx, job.ID); err != nil {
-			return fmt.Errorf("mark task %s failed: %w", job.ID, err)
+
+		if err := queue.FailWithLease(saveCtx, job.ID, job.LeaseToken); err != nil {
+			return fmt.Errorf(
+				"%w: fail task %s: %w",
+				task.ErrFinalization,
+				job.ID,
+				err,
+			)
 		}
+
 		return nil
 	}
-	if err := w.queue.Complete(saveCtx, job.ID); err != nil {
-		return fmt.Errorf("%w: complete task %s: %w",
-			task.ErrFinalization, job.ID, err)
+	if err := queue.CompleteWithLease(saveCtx, job.ID, job.LeaseToken); err != nil {
+		return fmt.Errorf(
+			"%w: complete task %s: %w",
+			task.ErrFinalization,
+			job.ID,
+			err,
+		)
 	}
 	log.Info("task completed")
+
 	return nil
+
 }
